@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-协议版本 **12**，合约版本 **v13.0.0**，来自主仓库 `johnyjt/pika` 提交 `626b6a0`。
+协议版本 **12**，合约版本 **v13.1.0**，来自主仓库 `johnyjt/pika` 提交 `9a532908`。
 本仓库只包含 OpenFour 审核所需的源码和测试，以及 BSC 主网的部署信息（见下节），不含生产凭证、服务端或运维工具。
 以下描述针对这份源码。
 
@@ -26,6 +26,8 @@
 
 **部署脚本在 `v13.0.0` 之后的改动**（只有 `script/DeployPikaMainnet.s.sol` 和 `test/fork/DeployPikaMainnet.t.sol`）：CONFIG 填入上面的地址；部署前检查允许 guardian 是三个 Safe 之一（仍不能是部署钱包或 keeper），允许 keeper 就是部署钱包（部署后它只保留 keeper 角色）；分叉测试按这个形态补了用例。主网分叉测试全部通过。
 
+**v13.1.0 新增的部分没有部署。** hook 的逐笔成交通知和 FOMOX / LUCKYX 两个模板（见“v13.1.0 相对 v13.0.0 的改动”）在主网和其他任何网络都没有部署。上面的主网 Hook 是 v13.0.0 的、没有成交通知；应用登记表里只有三个默认模板；没有为它们改动任何线上合约。
+
 ## 审核范围
 
 | 合约 | 职责 | 源码 |
@@ -42,8 +44,8 @@ Core、Registry、Tools、FeeRouter、生产曲线和交易模块是外部依赖
 
 同时收录外盘源码，供审核跟踪四个合约的完整调用路径：
 
-- `src/pika-market/`：Infinity hook、限价单管理器。
-- `src/pika-apps/`：App registry、销毁、分红、流动性模板。
+- `src/pika-market/`：Infinity hook（v13.1.0 起带逐笔成交通知）、限价单管理器。
+- `src/pika-apps/`：App registry；销毁、分红、流动性模板；v13.1.0 起另有可选的 FOMOX、LUCKYX 奖池模板、它们共用的基类和成交通知接口 `interfaces/IPikaTradeApps.sol`。
 - `src/common/`：guardian、费用数学、销毁 LP 的铸造逻辑。
 - `src/pika-launch/`：中枢、代币、模块、路由、订单部署器、交易 lens。
 - `script/`：分叉测试会用到的部署脚本及 helper。
@@ -78,6 +80,22 @@ Pika 没有取回毕业 LP 的入口；安全性依赖配置的官方 position m
 - 平台抽取项目费的 **10%**，其余分给应用槽位及创建者。交易仅记账，`pushFees` 后续原子转账并通知应用；任一环节失败则整次回滚。自动推送失败不阻止领取此前已经记入创建者账本的费用。`pushPlatformFees`（v12.12.0）只把平台费和平台抽成付给金库，不通知应用、不更新 `lastPushAt`，应用模板回滚拖不住平台费。
 - 任意路由/locker 在发射池交易均经过 hook；代币仍可在其他池交易。第三方可提供全区间流动性，其他区间只准由项目订单管理器创建，订单领取时收费。
   订单即使已完全换币，`settle` 移除仓位之前仍可能随价格反转而换回。
+- v13.1.0 起 hook 还可以把发射池的每笔成交在收完手续费后通知给项目最多两个成交类应用（FOMOX、LUCKYX），每个固定 250,000 gas、包在 `try` 里，应用失败不影响成交；没有这类应用的项目每笔成交不多花 gas。见“v13.1.0 相对 v13.0.0 的改动”。
+
+## v13.1.0 相对 v13.0.0 的改动
+
+新增外盘的两个可选应用模板，以及它们需要的 hook 成交通知。**审核的四个合约没有变化**：源码、它们编译用到的文件（包括 `src/pika-apps/interfaces/IPikaApps.sol`）以及 Hardhat 发布产物的字节码（含元数据哈希）都与 v13.0.0 相同。
+
+- **Hook 逐笔成交通知，第 1 代（`PikaHook`，`TRADE_FEED_VERSION = 1`）。** 毕业时中枢登记池子，hook 读代币的 `feeSlots()`，对 `notify` 的槽位做一次限 30,000 gas 的 `tradeFeed()` 静态调用，按槽位顺序记下返回 true 的，最多 `MAX_TRADE_FEEDS = 2` 个（`TradeFeedAdded`）。读不出槽位的代币、没有这个函数的模板（三个默认模板）没有通知；毕业不会因此失败。此后该池每笔成交在收完手续费、`notifyPoolFee` 记账之后，逐个调用 `onTrade(token, trader, buy, quoteValue)`，固定 `TRADE_FEED_GAS = 250,000`、包在 `try` 里：应用回滚或耗尽 gas 都不影响成交（`TradeFeedFailed`）。调用前要求剩余 gas 至少 `250,000 × 64/63 + 10,000`（否则 `InsufficientGasForApps`），交易者不能故意少给 gas 让应用记不上（例如卖出不被记录）。`quoteValue` 买入是付出的报价币（池子收入加平台费），卖出是毛报价币输出。交易者：locker 是 Pika 路由时取路由的 `trader()`，locker 没有代码时取 locker，否则取 `tx.origin`（ERC-4337 bundler 或中继之后就是 bundler）。挂单成交和曲线内盘成交不通知。
+- **Hook 的存储和 ABI。** `poolToken` 改为 `poolRefs`（池子的代币和通知数量放在同一个字里，没有成交类应用的项目每笔成交不多读存储），另加 `feeds` 映射；`poolToken(PoolId)` 的 ABI 不变。新增 `tradeFeeds(token)`、上述常量、`TradeFeedAdded`、`TradeFeedFailed`、`InsufficientGasForApps`。Hook 不可升级，要部署新的 hook 才生效。
+- **`PikaFomoxApp`（模板键 `fomox`，版本 1）**：倒计时轮次；每笔不低于项目最低额的合格买入重置截止时间，倒计时随轮次缩短；截止后最后 3 个不同的合格买家、本轮参与者（按合格买入额比例）和下一轮种子分奖池。
+- **`PikaLuckyxApp`（模板键 `luckyx`，版本 1）**：每 N 笔合格买入（或超过最长时长）用 Chainlink VRF v2.5 开一次奖，一个大奖加最多 5 个小奖；每个地址每期最多中一个奖。
+- **`PikaPrizeAppBase`**，两者共用：它们是普通的 Contract 类模板（每个模板一个 UUPS 代理，只能由登记表的 `upgradeAuthority` 升级），经现有手续费槽位收项目费。报价币手续费直接进项目奖池；meme 手续费先记账，由 keeper 经项目自己的路由卖成报价币（`convert`，最低输出用 `previewConvert`）。自动发奖：发报价币，或经 PancakeSwap V2 换成指定的奖励代币（不低于交易对现价的 90%，否则改发报价币）；转账失败的记为待领，由获奖者 `claim`。keeper 的 gas 按登记表 owner 为每种报价币设的费率从奖池报销，每次最多奖池的 10%（参与者每笔最多该笔的 10%）。合约地址、平台账户、创建者手续费钱包和项目发起者不能中奖。除了升级权限方升级模板，owner 和发起者都没有动用奖池的入口。
+- **`IPikaTradeApp`**（`tradeFeed()`、`onTrade(...)`）单独放在 `interfaces/IPikaTradeApps.sol`，使四个审核合约编译用到的 `IPikaApps.sol` 保持不变。
+
+**上线不升级任何线上合约。** 部署钱包部署新的 hook 和新的 `PikaOrderDeployer`（挂单管理器实现绑定一个 hook），都绑定到中枢，再部署两个模板的实现和代理。中枢 owner 执行一批 timelock 调用：`hub.setComponents`（沿用线上路由和仓位合约，换新 hook 和订单部署器）、`registry.addTemplate` 上架 `fomox` 和 `luckyx`、`registry.setMaxApps(2)`、两个模板的 Gas 收款地址和各报价币 Gas 费、LUCKYX 的 VRF 设置；VRF 订阅 owner 把 LUCKYX 代理加为 consumer。中枢、代币实现、两个 OpenFour 模块、登记表、默认模板、路由、TradeLens 和 Guard 都保持原样。此前创建的项目固定在旧组件和旧 hook 上，没有成交通知。以上都还没有部署；新增部分尚未经过独立审计。
+
+两个模板的测试和这次上线的部署脚本留在主仓库：应用属于外盘，不在 OpenFour 的审核范围内。本仓库导出的创建、交易、迁移测试在新 hook 上运行（没有成交类应用、通知数量为零），无需修改全部通过。
 
 ## v13.0.0 相对 v12.12.1 的改动
 
@@ -151,6 +169,7 @@ Pika 没有取回毕业 LP 的入口；安全性依赖配置的官方 position m
 - Pika 模块实现将 `(hub, core)` 固定为不可变量；OpenFour 治理保留 beacon、Core、Registry 等权限。已有项目也跟随 beacon，不能把旧 beacon 升级成绑定另一中枢/Core 的实现；不兼容的接线或存储应使用新模块键和单独审核的组合。
 - 平台的独立升级权限可升级共享 App，影响存量项目。错误的 holder-book 升级可能阻断转账；暂停 sink 不绕过持仓记账，也不暂停分红领取。
 - Guardian 只能收紧：停创建、撤销 keeper、禁用模板或暂停其交易入口。
+- FOMOX / LUCKYX 模板（v13.1.0，未部署）给登记表 owner 的只有 Gas 收款地址、按报价币设的 Gas 费和 LUCKYX 的 VRF 设置；每次报销最多奖池的 10%。keeper 兑换 meme 手续费时须诚实给最低输出、截止后应尽快结算；它拿不走奖池。
 - 主网部署脚本当前的 owner 和升级延时均为 **零**，并检查 Safe 门槛；guardian 可以是 Safe，keeper 可以是部署钱包（见“BSC 主网部署”）。这是治理选择，不提供强制响应窗口；线上实际权限需要单独核对。
 
 ## 构建与验证
@@ -207,6 +226,14 @@ Gas 随应用和持仓状态变化，请用本版本 `test_GasOnRealCore --isola
 
 ## 本快照验证结果
 
+2026-11-29（v13.1.0），在全新克隆中导入 `9a532908` 的审核源码（`src/` 与主仓库逐个文件核对），并使用固定依赖完成：
+
+- Hardhat 双编译器构建（`--concurrency 1`）：**128 个文件通过**。`PikaToken`（21,397 字节）、`PikaTokenModule`（5,510）、`PikaMigrateModule`（4,080）、`PikaLaunchFactory`（21,697）的运行时代码与 v13.0.0 的构建逐字节相同，含元数据哈希。`PikaHook` 9,559 字节，`PikaFomoxApp` 22,467，`PikaLuckyxApp` 21,995。
+- lite 配置：**121 项通过**。
+- 默认发布配置：**129 项通过、3 项跳过**（跳过的是真实链分叉，随后单独启用）。
+- BSC 主网分叉：**9 项通过**，覆盖 Core、带新 hook 的整套部署和曲线/交易模块。
+- BSC 测试网真实 Core 分叉：**8 项通过**（`--isolate`，节点 `https://bsc-testnet-dataseed.bnbchain.org`）。只改了本地分叉状态，没有广播交易。
+
 2026-11-08（v13.0.0），在全新克隆中导入 `626b6a0` 的审核源码，并使用固定依赖完成：
 
 - `git diff v12.12.1 HEAD -- src test script foundry.toml remappings.txt hardhat.config.js` 为空：受审源码、测试、脚本和构建配置与 v12.12.1 相同。
@@ -243,15 +270,15 @@ Gas 随应用和持仓状态变化，请用本版本 `test_GasOnRealCore --isola
   本次使用 `https://bsc-testnet-dataseed.bnbchain.org`；PublicNode 节点返回 HTTP 403。
 - 相对 v12.10.0，没有应用源码或存储声明变化；中枢只改常量、校验和 getter，存储声明不变。
 
-下表是 v12.12.1（2026-11-08）测试网分叉 `test_GasOnRealCore --isolate` 得到的交易 gas。这是可复现的测试场景，不是任意应用、余额、calldata 或链状态的 gas 上限。
+下表是 v13.1.0（2026-11-29）测试网分叉 `test_GasOnRealCore --isolate` 得到的交易 gas，并列出 v12.12.1（2026-11-08）作对照；按预算买并毕业现在多了 hook 查找成交通知的一步。这是可复现的测试场景，不是任意应用、余额、calldata 或链状态的 gas 上限。
 
-| 步骤 | Gas |
-| --- | ---: |
-| 带分红应用创建，不首买 | 3,324,926 |
-| 无应用创建 | 3,078,189 |
-| 按预算买，新持有人 | 1,029,333 |
-| 按数量买，新持有人 | 517,255 |
-| 按数量买，已有持有人 | 483,055 |
-| 卖出 | 454,343 |
-| 按预算买并毕业 | 1,729,203 |
-| 无应用按数量买，新持有人 | 484,557 |
+| 步骤 | v13.1.0 Gas | v12.12.1 Gas |
+| --- | ---: | ---: |
+| 带分红应用创建，不首买 | 3,325,102 | 3,324,926 |
+| 无应用创建 | 3,078,353 | 3,078,189 |
+| 按预算买，新持有人 | 1,012,233 | 1,029,333 |
+| 按数量买，新持有人 | 517,255 | 517,255 |
+| 按数量买，已有持有人 | 483,055 | 483,055 |
+| 卖出 | 454,343 | 454,343 |
+| 按预算买并毕业 | 1,740,792 | 1,729,203 |
+| 无应用按数量买，新持有人 | 484,557 | 484,557 |

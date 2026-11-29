@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Protocol **12**, contracts **v13.0.0**, exported from `johnyjt/pika` commit `626b6a0`.
+Protocol **12**, contracts **v13.1.0**, exported from `johnyjt/pika` commit `9a532908`.
 This repository contains the source and focused tests submitted for OpenFour review, and the BSC mainnet deployment
 (next section). It does not contain production credentials, server code, or operational tooling. The descriptions below
 refer to this source snapshot.
@@ -45,6 +45,10 @@ Core `0xebe7b6C1089D9F72aD07f34E36d898e44E5e27f3`.
 one of the Safes (never the deployer or the keeper) and let the keeper be the deployer, which keeps only the keeper role
 after the deployment; the fork test covers that shape. The mainnet fork tests pass.
 
+**Not deployed: the v13.1.0 additions.** The hook's trade feed and the FOMOX / LUCKYX templates (see "v13.1.0 changes
+since v13.0.0") are not deployed on mainnet or any other network. The mainnet hook above is the v13.0.0 hook without the
+feed, the app registry lists only the three default templates, and no live contract has been changed for them.
+
 ## Review scope
 
 | Contract | Role | Source |
@@ -61,8 +65,9 @@ in this repository. Their public interfaces and the reference standard vault are
 
 All Pika outer-market code is included so the review can follow the four reviewed contracts' complete call graph:
 
-- `src/pika-market/`: Infinity hook and limit-order manager.
-- `src/pika-apps/`: App registry, burn, dividend and liquidity templates.
+- `src/pika-market/`: Infinity hook (with the per-trade app feed since v13.1.0) and limit-order manager.
+- `src/pika-apps/`: App registry; burn, dividend and liquidity templates; since v13.1.0 the optional FOMOX and LUCKYX
+  prize templates, their shared base and the trade-app interface `interfaces/IPikaTradeApps.sol`.
 - `src/common/`: guardian seat, fee math and burned-liquidity minting.
 - `src/pika-launch/`: hub, token, modules, router, order-manager deployer and trade lens.
 - `script/`: only the deployment scripts/helpers used by the fork tests.
@@ -117,6 +122,62 @@ configured official position manager and Infinity contracts. The pool uses tick 
 - The hook charges any router/locker using the launch pool. Other pools and venues remain available to the token.
   Full-range liquidity is open to third parties; other ranges must be created by the launch's order manager, which
   charges order fees on claim. A fully converted order can convert back until `settle` removes its position.
+- Since v13.1.0 a hook can also report every launch-pool swap to at most two of the launch's trade apps (FOMOX,
+  LUCKYX), after the fees are taken, each with a fixed 250,000 gas stipend inside `try`; a failing app never fails the
+  swap. Launches without such apps pay nothing extra per swap. See "v13.1.0 changes since v13.0.0".
+
+## v13.1.0 changes since v13.0.0
+
+Two optional app templates for the outer market, and the hook feed they need. **The four reviewed contracts did not
+change**: their sources, the files they compile (including `src/pika-apps/interfaces/IPikaApps.sol`) and their Hardhat
+release bytecode, metadata hash included, are identical to v13.0.0.
+
+- **Hook trade feed, generation 1 (`PikaHook`, `TRADE_FEED_VERSION = 1`).** When the hub registers a launch pool at
+  graduation, the hook reads the token's `feeSlots()`, asks each notified slot `tradeFeed()` with a 30,000 gas static
+  call, and remembers at most `MAX_TRADE_FEEDS = 2` slots that answer true, in slot order (`TradeFeedAdded`). A token
+  that cannot list its slots, or a template without the function (the three default templates), gets no feed;
+  graduation never fails over it. After every swap on that pool, once the fees are taken and `notifyPoolFee` is booked,
+  the hook calls `onTrade(token, trader, buy, quoteValue)` on each feed with exactly `TRADE_FEED_GAS = 250,000` inside
+  `try`; a feed that reverts or runs out of gas never fails the swap (`TradeFeedFailed`). The hook first requires
+  `250,000 × 64/63 + 10,000` gas left (`InsufficientGasForApps` otherwise), so a trader cannot starve a feed on purpose
+  (for example to keep a sell from being recorded). `quoteValue` is the quote a buyer paid (pool input plus the platform
+  fee) or a sell's gross quote output. The trader is the Pika router's `trader()` when the router is the locker, the
+  locker when it has no code, otherwise `tx.origin` (behind an ERC-4337 bundler or relayer that is the bundler).
+  Limit-order fills and curve trades are not reported.
+- **Storage and ABI of the hook.** `poolToken` becomes `poolRefs` (the pool's token and its feed count in one word, so a
+  launch without trade apps reads nothing extra per swap) plus a `feeds` mapping; the `poolToken(PoolId)` getter keeps
+  its ABI. New: `tradeFeeds(token)`, the constants above, `TradeFeedAdded`, `TradeFeedFailed`,
+  `InsufficientGasForApps`. The hook is not upgradeable; the change needs a new hook.
+- **`PikaFomoxApp` (template key `fomox`, version 1)**: a countdown round; each eligible buy of at least the launch's
+  minimum resets the deadline, which shrinks over the round; when it passes, the last three distinct eligible buyers,
+  the round's participants (pro rata to their eligible buys) and the next round's seed share the pool.
+- **`PikaLuckyxApp` (template key `luckyx`, version 1)**: every N eligible buys (or after a maximum duration) a draw
+  with Chainlink VRF v2.5 pays a big prize and up to five small prizes; one prize per address per period.
+- **`PikaPrizeAppBase`**, shared by both: they are ordinary Contract templates (UUPS proxies, one per template, upgradable
+  only by the registry's `upgradeAuthority`) that take the launch's project fee through the existing fee slots. Quote
+  fees go straight to the launch's pool; meme fees are booked and sold by the keeper through the launch's router
+  (`convert`, with `previewConvert` for the minimum output). Prizes are paid automatically, in the quote or in a chosen
+  reward token through PancakeSwap V2 at no worse than 90% of the pair's spot price (falling back to the quote);
+  failed transfers are credited for the winner to `claim`. A keeper's gas is reimbursed from the pool at rates the
+  registry owner sets per quote, capped at 10% of the pool per operation (10% of each participant payment). Contracts,
+  platform accounts, the creator fee wallet and the launch's creator cannot win. Short of a template upgrade by the
+  upgrade authority, there is no owner or creator path to the pool.
+- **`IPikaTradeApp`** (`tradeFeed()`, `onTrade(...)`) lives in its own file, `interfaces/IPikaTradeApps.sol`, so that
+  `IPikaApps.sol`, which the four reviewed contracts compile, stays unchanged.
+
+**Rollout without upgrading any live contract.** A deployer deploys the new hook and a new `PikaOrderDeployer` (an
+order-manager implementation is bound to one hook), binds both to the hub, and deploys the two template
+implementations and proxies. The hub owner then runs one timelock batch: `hub.setComponents` with the live router and
+position manager and the new hook and order deployer, `registry.addTemplate` for `fomox` and `luckyx`,
+`registry.setMaxApps(2)`, the templates' gas recipient and per-quote fees, and LUCKYX's VRF settings; the VRF
+subscription owner adds the LUCKYX proxy as a consumer. The hub, the token implementation, both OpenFour modules, the
+registry, the default templates, the router, the trade lens and the guard stay as deployed. Launches created earlier
+keep their pinned components and old hook and get no feed. None of this has been deployed; the additions are not yet
+independently audited.
+
+The templates' tests and the deployment script for this rollout stay in the main repository: the apps are outer-market
+code outside OpenFour's review scope. The exported create, trade and migrate suites in this repository run against the
+new hook (launches without trade apps, feed count zero) and pass unchanged.
 
 ## v13.0.0 changes since v12.12.1
 
@@ -256,6 +317,9 @@ reservation refunds credit the swap caller's vault delta; treasury and creator f
 - The platform's separate upgrade authority can upgrade shared App proxies, including for existing launches.
   A faulty holder-book upgrade can block transfers; pausing a sink does not bypass holder accounting or stop claims.
 - Guardian powers only tighten: stop creation, revoke a keeper, disable a template or pause its trading entries.
+- The FOMOX / LUCKYX templates (v13.1.0, not deployed) give the registry owner only their gas recipient, per-quote gas
+  fees and LUCKYX's VRF settings; any reimbursement is capped at 10% of a pool per operation. Their keeper is trusted
+  to pick honest minimum outputs when it converts meme fees, and to settle soon after a deadline; it cannot take a pool.
 - Mainnet deployment scripts currently specify **zero owner and upgrade delay**, with Safe threshold checks; the guardian may be a Safe and the keeper may be the deployer (see "BSC mainnet deployment").
   This is a governance choice, not an enforced response window. Live permissions must be checked separately.
 
@@ -315,6 +379,18 @@ an audit of OpenFour's closed-source internals. Gas depends on the selected apps
 
 ## Validation of this snapshot
 
+On 2026-11-29 (v13.1.0), a fresh clone with pinned submodules, populated from the `9a532908` export (its `src/` checked
+file by file against the main repository), passed:
+
+- Hardhat dual-compiler build (`--concurrency 1`): **128 files**. The deployed bytecode of `PikaToken` (21,397 bytes),
+  `PikaTokenModule` (5,510), `PikaMigrateModule` (4,080) and `PikaLaunchFactory` (21,697) is byte for byte that of the
+  v13.0.0 build, metadata hash included. `PikaHook` is 9,559 bytes, `PikaFomoxApp` 22,467, `PikaLuckyxApp` 21,995.
+- Lite profile: **121 passed**.
+- Default release profile: **129 passed, 3 skipped** (the real-chain suites, then enabled separately).
+- BSC mainnet fork: **9 passed** (Core, the full deployment with the new hook, the curve/trade modules).
+- BSC testnet real-Core fork: **8 passed** with `--isolate`, through `https://bsc-testnet-dataseed.bnbchain.org`. Only
+  local fork state changed; nothing was broadcast.
+
 On 2026-11-08 (v13.0.0), a fresh clone populated from the `626b6a0` export with pinned submodules passed:
 
 - `git diff v12.12.1 HEAD -- src test script foundry.toml remappings.txt hardhat.config.js` is empty: the reviewed
@@ -363,16 +439,17 @@ On 2026-11-08 (v12.11.0), a fresh clone populated from the `ad23ca8` export with
 - No app source or storage declarations changed from v12.10.0. The hub changes constants, validation and getter
   functions only; its storage declarations are unchanged.
 
-The table below is the v12.12.1 (2026-11-08) testnet fork's `test_GasOnRealCore --isolate` measurement.
+The table below is the v13.1.0 (2026-11-29) testnet fork's `test_GasOnRealCore --isolate` measurement, with
+v12.12.1 (2026-11-08) for comparison; the budget buy that graduates now also lets the hook look for trade feeds.
 It is a reproducible test scenario, not a bound for arbitrary apps, balances, calldata or network state.
 
-| Step | Gas |
-| --- | ---: |
-| Create with dividend app, no first buy | 3,324,926 |
-| Create without apps | 3,078,189 |
-| Budget buy, new holder | 1,029,333 |
-| Amount buy, new holder | 517,255 |
-| Amount buy, existing holder | 483,055 |
-| Sell | 454,343 |
-| Budget buy that graduates | 1,729,203 |
-| Amount buy without apps, new holder | 484,557 |
+| Step | v13.1.0 gas | v12.12.1 gas |
+| --- | ---: | ---: |
+| Create with dividend app, no first buy | 3,325,102 | 3,324,926 |
+| Create without apps | 3,078,353 | 3,078,189 |
+| Budget buy, new holder | 1,012,233 | 1,029,333 |
+| Amount buy, new holder | 517,255 | 517,255 |
+| Amount buy, existing holder | 483,055 | 483,055 |
+| Sell | 454,343 | 454,343 |
+| Budget buy that graduates | 1,740,792 | 1,729,203 |
+| Amount buy without apps, new holder | 484,557 | 484,557 |
