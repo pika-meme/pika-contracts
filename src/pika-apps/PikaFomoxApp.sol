@@ -11,23 +11,28 @@ import { PikaPrizeAppBase } from "./PikaPrizeAppBase.sol";
 ///      - A round starts with the first valid buy once the pool holds at least the launch's start threshold. Each
 ///        valid buy sets the deadline to now + the current countdown T, where T starts at `t0` and loses `shrinkStep`
 ///        for every full `shrinkInterval` the round has run, down to `minT`; every round starts again from `t0`. A buy
-///        at or after the deadline does not count; the round waits for `settle`, which anyone may run (the keeper
-///        does, and is reimbursed). Between the deadline and the settlement no buy counts.
+///        at or after the deadline does not count; the round waits for `settle`: a keeper's for the first
+///        `KEEPER_WINDOW` after the deadline (it is reimbursed), anyone's after that. Between the deadline and the
+///        settlement no buy counts.
 ///      - Ranks are by address: the last `RING` valid buys are kept, and a buyer counts only at its latest buy, so the
 ///        settlement walks back from the newest buy to the first three distinct eligible buyers. An address that sold
 ///        during the round (before the deadline) is disqualified (no rank, no participant share); so is any account
-///        `_eligible` refuses at settlement, and the next buyers move up. Buys by such accounts (and sells by anyone)
+///        `_eligible` refuses at settlement or that no longer holds what its valid buys of the round delivered
+///        (`boughtOf`, `_holds`), and the next buyers move up. Buys by such accounts (and sells by anyone)
 ///        still count for the countdown only when the buyer is eligible at the time of the buy: contracts, the
 ///        launch's platform accounts, its creator and fee wallet never move the countdown.
 ///      - At settlement the pool, less the keeper's gas (`op` plus `transfer` per winner, at most 10%), is split by
-///        the launch's shares: places 1 to 3 are paid at once (in the reward token when there is one), the
-///        participants' share is set aside for `distribute`, the seed share stays. Places nobody fills stay in the pool.
+///        the launch's shares: places 1 to 3 are paid at once (in quote; in the launch's reward token when a keeper
+///        settles and names a minimum rate, one swap for the three), the participants' share is set aside for
+///        `distribute`, the seed share stays. Places nobody fills stay in the pool.
 ///      - `distribute` pays the set-aside share in batches, pro rata to each participant's valid buys in the round
-///        (in the reward token when there is one, one swap per batch). A share not above the per-transfer gas fee, or
-///        of an account no longer eligible, goes back to the pool, as does the rounding left after the last batch.
+///        (in quote, or in the reward token as above, one swap per batch); a keeper's for the first `KEEPER_WINDOW`
+///        after the settlement, anyone's after that. A share not above the per-transfer gas fee, or of an account no
+///        longer eligible or no longer holding what it bought in the round, goes back to the pool, as does the
+///        rounding left after the last batch.
 contract PikaFomoxApp is PikaPrizeAppBase {
     bytes32 public constant KEY = "fomox";
-    uint16 public constant VERSION = 1;
+    uint16 public constant VERSION = 2;
     /// @notice Valid buys remembered per launch for the ranking (the newest `RING`).
     uint256 public constant RING = 32;
     /// @notice Most participants paid by one `distribute` call.
@@ -96,13 +101,15 @@ contract PikaFomoxApp is PikaPrizeAppBase {
     }
 
     /// @notice A round's participant pool: the eligible buy total (`weight`, frozen at the deadline), the share set
-    ///         aside at settlement, what is still unpaid, and how far `distribute` has gone through the entries.
+    ///         aside at settlement, what is still unpaid, how far `distribute` has gone through the entries, and
+    ///         when the round was settled.
     struct Distribution {
         uint256 weight;
         uint128 share;
         uint128 remaining;
         uint32 cursor;
         bool settled;
+        uint64 settledAt;
     }
 
     mapping(address token => Config) private configs;
@@ -111,6 +118,9 @@ contract PikaFomoxApp is PikaPrizeAppBase {
     mapping(address token => mapping(address account => Player)) private players;
     mapping(address token => mapping(uint32 round => Entry[])) private entries;
     mapping(address token => mapping(uint32 round => Distribution)) private distributions;
+    /// @notice The launch tokens an account's valid buys of a round delivered: what it must still hold to rank or
+    ///         share in that round.
+    mapping(address token => mapping(uint32 round => mapping(address account => uint256))) public boughtOf;
 
     error RoundNotOver();
     error NotSettled();
@@ -141,7 +151,8 @@ contract PikaFomoxApp is PikaPrizeAppBase {
         uint256 gas,
         uint256 poolAfter
     );
-    /// @notice A participant's share returned to the pool: below the transfer fee, or the account not eligible.
+    /// @notice A participant's share returned to the pool: below the transfer fee, or the account not eligible or
+    ///         not holding what it bought in the round.
     event ShareRolledOver(address indexed token, uint32 indexed round, address indexed account, uint256 amount);
     /// @notice Every participant of the round was handled; `rolled` (rounding) went back to the pool.
     event DistributionFinished(address indexed token, uint32 indexed round, uint256 rolled);
@@ -194,7 +205,10 @@ contract PikaFomoxApp is PikaPrizeAppBase {
     // Trades
     // ---------------------------------------------------------------------------------------------------------
 
-    function _onTrade(address token, address trader, bool buy, uint256 quoteValue) internal override {
+    function _onTrade(address token, address trader, bool buy, uint256 quoteValue, uint256 memeAmount)
+        internal
+        override
+    {
         Round memory r = rounds[token];
         if (!buy) {
             if (r.active && block.timestamp < r.deadline) _disqualify(token, r.id, trader);
@@ -215,6 +229,7 @@ contract PikaFomoxApp is PikaPrizeAppBase {
         uint32 seq = ++r.seq;
         rounds[token] = r;
         ring[token][seq % RING] = trader;
+        boughtOf[token][r.id][trader] += memeAmount;
         _recordBuy(token, r.id, trader, seq, quoteValue);
         emit BuyRecorded(token, r.id, trader, quoteValue, r.deadline, t, seq);
     }
@@ -268,22 +283,51 @@ contract PikaFomoxApp is PikaPrizeAppBase {
     // Settlement
     // ---------------------------------------------------------------------------------------------------------
 
-    /// @notice Close the round once its countdown ran out and pay the first three places. Anyone may call it; a
-    ///         keeper is reimbursed from the pool.
-    function settle(address token) external nonReentrant {
+    /// @notice Close the round once its countdown ran out and pay the first three places: a keeper for the first
+    ///         `KEEPER_WINDOW` after the deadline (reimbursed from the pool), anyone after that.
+    /// @param minRewardRate For a keeper paying in the launch's reward token: the least reward-token units it accepts
+    ///        per `RATE_UNIT` units of quote. Zero, or any other caller, pays in quote.
+    function settle(address token, uint256 minRewardRate) external nonReentrant {
         _requireRegistered(token);
         Round memory r = rounds[token];
         if (!r.active || block.timestamp < r.deadline) revert RoundNotOver();
+        _requireTurn(r.deadline);
         _resolveCreator(token);
         rounds[token].active = false;
-        (address[3] memory winners, uint256 k) = _winners(token, r);
-        (uint256[3] memory amounts, uint256 gas, uint256 part, uint256 left) = _split(token, r.id, k);
+        (address[3] memory winners, uint256[3] memory amounts, uint256 k) = _close(token, r);
+        _payPlaces(token, r.id, winners, amounts, k, minRewardRate);
+    }
+
+    /// @dev Ranks the round, splits the pool and pays the keeper's gas; the places are paid by the caller.
+    function _close(address token, Round memory r)
+        private
+        returns (address[3] memory winners, uint256[3] memory amounts, uint256 k)
+    {
+        (winners, k) = _winners(token, r);
+        uint256 gas;
+        uint256 part;
+        uint256 left;
+        (amounts, gas, part, left) = _split(token, r.id, k);
         emit RoundSettled(token, r.id, winners, amounts, part, entries[token][r.id].length, gas, left);
         _reimburse(token, launches[token].quote, OP_SETTLE, gas);
+    }
+
+    function _payPlaces(
+        address token,
+        uint32 id,
+        address[3] memory winners,
+        uint256[3] memory amounts,
+        uint256 k,
+        uint256 minRewardRate
+    ) private {
+        address[] memory to = new address[](k);
+        uint256[] memory paid = new uint256[](k);
+        uint8[] memory kinds = new uint8[](k);
         for (uint256 i; i < k; ++i) {
             // forge-lint: disable-next-line(unsafe-typecast)
-            _payPrize(token, winners[i], amounts[i], r.id, uint8(KIND_FIRST + i));
+            (to[i], paid[i], kinds[i]) = (winners[i], amounts[i], uint8(KIND_FIRST + i));
         }
+        _payPrizes(token, to, paid, kinds, id, minRewardRate);
     }
 
     /// @dev Splits the pool for `k` winners: the keeper's gas first (none for anyone else), then the places, the
@@ -310,12 +354,14 @@ contract PikaFomoxApp is PikaPrizeAppBase {
         dist.share = uint128(part);
         dist.remaining = uint128(part);
         dist.settled = true;
+        dist.settledAt = uint64(block.timestamp);
         left -= part;
         pool[token] = left;
     }
 
     /// @dev The first three distinct eligible buyers, walking back from the newest buy of the round: a buyer counts
-    ///      only at its latest buy, and not if it sold in the round or `_eligible` refuses it now.
+    ///      only at its latest buy, and not if it sold in the round, `_eligible` refuses it now or it no longer holds
+    ///      what it bought in the round.
     function _winners(address token, Round memory r) private view returns (address[3] memory w, uint256 k) {
         uint256 n = r.seq < RING ? r.seq : RING;
         for (uint256 j; j < n && k < 3; ++j) {
@@ -323,19 +369,26 @@ contract PikaFomoxApp is PikaPrizeAppBase {
             address a = ring[token][s % RING];
             Player memory pl = players[token][a];
             if (pl.round != r.id || pl.lastSeq != s || pl.soldRound == r.id) continue;
-            if (!_eligible(token, a)) continue;
+            if (!_eligible(token, a) || !_holds(token, a, boughtOf[token][r.id][a])) continue;
             w[k++] = a;
         }
     }
 
-    /// @notice Pay the next `maxCount` participants of a settled round (at most `MAX_DISTRIBUTE`). Anyone may call
-    ///         it; a keeper takes each paid transfer's gas fee (at most 10% of that payment) out of the payment.
-    function distribute(address token, uint32 round, uint256 maxCount) external nonReentrant returns (bool done) {
+    /// @notice Pay the next `maxCount` participants of a settled round (at most `MAX_DISTRIBUTE`): a keeper for the
+    ///         first `KEEPER_WINDOW` after the settlement, anyone after that. A keeper takes each paid transfer's gas
+    ///         fee (at most 10% of that payment) out of the payment.
+    /// @param minRewardRate As for `settle`.
+    function distribute(address token, uint32 round, uint256 maxCount, uint256 minRewardRate)
+        external
+        nonReentrant
+        returns (bool done)
+    {
         _requireRegistered(token);
         Distribution memory dist = distributions[token][round];
         if (!dist.settled) revert NotSettled();
         uint256 len = entries[token][round].length;
         if (dist.cursor >= len) revert NothingToDo();
+        _requireTurn(dist.settledAt);
         _resolveCreator(token);
         if (maxCount > MAX_DISTRIBUTE) maxCount = MAX_DISTRIBUTE;
         uint256 end = dist.cursor + maxCount;
@@ -353,7 +406,11 @@ contract PikaFomoxApp is PikaPrizeAppBase {
         distributions[token][round] = dist;
         if (rolled != 0) pool[token] += rolled;
         _reimburse(token, launches[token].quote, OP_DISTRIBUTE, b.gas);
-        _payShares(token, round, b.to, b.amounts);
+        uint8[] memory kinds = new uint8[](b.to.length);
+        for (uint256 i; i < kinds.length; ++i) {
+            kinds[i] = KIND_PARTICIPANT;
+        }
+        _payPrizes(token, b.to, b.amounts, kinds, round, minRewardRate);
     }
 
     /// @dev One `distribute` batch: who is paid what (net of the keeper's fee), the shares used up (paid, fees and
@@ -382,7 +439,10 @@ contract PikaFomoxApp is PikaPrizeAppBase {
             if (e.amount == 0) continue;
             uint256 s = dist.share * uint256(e.amount) / dist.weight;
             b.used += s;
-            if (s <= b.fee || !_eligible(token, e.account)) {
+            if (
+                s <= b.fee || !_eligible(token, e.account)
+                    || !_holds(token, e.account, boughtOf[token][round][e.account])
+            ) {
                 b.rolled += s;
                 emit ShareRolledOver(token, round, e.account, s);
                 continue;
@@ -401,34 +461,6 @@ contract PikaFomoxApp is PikaPrizeAppBase {
         assembly ("memory-safe") {
             mstore(to, n)
             mstore(amounts, n)
-        }
-    }
-
-    /// @dev Pays a batch: one swap of its total into the reward token, shared pro rata, or quote when there is no
-    ///      reward token or the swap fails.
-    function _payShares(address token, uint32 round, address[] memory to, uint256[] memory amounts) private {
-        uint256 n = to.length;
-        if (n == 0) return;
-        Launch memory l = launches[token];
-        uint256 total;
-        for (uint256 i; i < n; ++i) {
-            total += amounts[i];
-        }
-        if (l.rewardToken != address(0)) {
-            (bool ok, uint256 got, uint256 unspent) = _swapToReward(l.quote, l.rewardToken, total, address(this));
-            if (ok) {
-                if (unspent != 0) pool[token] += unspent;
-                for (uint256 i; i < n; ++i) {
-                    uint256 r = got * amounts[i] / total;
-                    _sendOrCredit(l.rewardToken, to[i], r);
-                    emit PrizePaid(token, to[i], round, KIND_PARTICIPANT, amounts[i], l.rewardToken, r);
-                }
-                return;
-            }
-        }
-        for (uint256 i; i < n; ++i) {
-            _sendOrCredit(l.quote, to[i], amounts[i]);
-            emit PrizePaid(token, to[i], round, KIND_PARTICIPANT, amounts[i], l.quote, amounts[i]);
         }
     }
 
@@ -485,7 +517,7 @@ contract PikaFomoxApp is PikaPrizeAppBase {
     }
 
     /// @notice An account in the current (or last) round: its valid buys, whether it sold in it, whether it may
-    ///         win now, and its latest buy's sequence number.
+    ///         win now (eligible, and holding what it bought in the round), and its latest buy's sequence number.
     function playerOf(address token, address account)
         external
         view
@@ -498,7 +530,7 @@ contract PikaFomoxApp is PikaPrizeAppBase {
             lastSeq = pl.lastSeq;
             if (pl.index != 0) amount = entries[token][id][pl.index - 1].amount;
         }
-        eligible = !sold && _eligible(token, account);
+        eligible = !sold && _eligible(token, account) && _holds(token, account, boughtOf[token][id][account]);
     }
 
     function distributionOf(address token, uint32 round)

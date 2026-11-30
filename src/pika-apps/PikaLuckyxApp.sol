@@ -47,18 +47,36 @@ interface IPikaVRFCoordinatorV2Plus {
 ///      - `requestDraw` (anyone; the keeper normally) asks the coordinator for one random word; the pool pays the VRF
 ///        fee and, for a keeper, its gas (at most 10% together). `rawFulfillRandomWords` only stores the word. Should
 ///        the coordinator not answer within `VRF_RETRY_DELAY`, a keeper may ask again, at the platform's cost.
-///      - `payout` (anyone; the keeper normally) draws the winners from the word and pays them: the prize is the pool,
-///        less the keeper's gas (`op` plus `transfer` per winner, at most 10%), times the launch's payout share; the
-///        big prize takes its share of it, the small prizes split the rest equally. Each prize goes to the ticket at a
-///        pseudo-random index derived from the word; a ticket whose holder already won in the period, sold during the
-///        period (before the draw was requested) or is not eligible any more is drawn again, up to
-///        `DRAW_ATTEMPTS` times, then the tickets are scanned from a random point, so a prize is left out only when no
-///        eligible holder is left. Prizes left out stay in the pool, like the payout share's complement.
+///      - `payout` (a keeper for the first `KEEPER_WINDOW` after the word arrived, anyone after that) draws the
+///        winners from the word and pays them: the prize is the pool, less the keeper's gas (`op` plus `transfer` per
+///        winner, at most 10%), times the launch's payout share; the big prize takes its share of it, the small prizes
+///        split the rest equally. Each prize goes to the ticket at a pseudo-random index derived from the word; a
+///        ticket whose holder already won in the period, sold during the period (before the draw was requested), is
+///        not eligible any more or no longer holds what its tickets' buys delivered is drawn again, up to
+///        `DRAW_ATTEMPTS` times, then the tickets are scanned from a random point. A payout examines each ticket at
+///        most once and stops at `DRAW_BUDGET`, so its gas is bounded whatever the tickets are (audit 2026-11-30,
+///        H-3): a prize is left out when no eligible holder is left, or when the budget ran out first, which takes
+///        hundreds of tickets whose holders sold, or did not sell and yet cannot win. Prizes left out stay in the pool, like
+///        the payout share's complement.
+///      - A draw that got no answer within `DRAW_TIMEOUT` of its request, or no payout within `DRAW_TIMEOUT` of the
+///        answer, can be abandoned by anyone
+///        (`abandonDraw`): the period ends without prizes and the pool waits for the next one.
 contract PikaLuckyxApp is PikaPrizeAppBase {
     bytes32 public constant KEY = "luckyx";
-    uint16 public constant VERSION = 1;
+    uint16 public constant VERSION = 2;
     /// @notice Random draws per prize before the fallback scan.
     uint256 public constant DRAW_ATTEMPTS = 24;
+    /// @notice The work one payout may spend examining tickets, all prizes together: a ticket whose holder sold in
+    ///         the period costs `SOLD_COST` (two storage reads turn it down: about 6,000 gas from cold storage), any
+    ///         other `CHECK_COST` (eligibility and balance are read from the launch token: about 18,000). So a
+    ///         payout examines at most 500 sold tickets or 166 that need the full check, about 3 million gas at the
+    ///         worst in a transaction of its own, which with the payments fits the platform keeper's 5 million with
+    ///         its margin (audit 2026-11-30, fix review F-2: measure from cold storage).
+    uint256 public constant DRAW_BUDGET = 500;
+    uint256 internal constant SOLD_COST = 1;
+    uint256 internal constant CHECK_COST = 3;
+    /// @notice A draw without an answer or a payout this long after its request can be abandoned by anyone.
+    uint256 public constant DRAW_TIMEOUT = 24 hours;
     /// @notice A keeper may ask the coordinator again after this long without an answer.
     uint256 public constant VRF_RETRY_DELAY = 1 hours;
     uint256 public constant MAX_SMALL_PRIZES = 5;
@@ -94,20 +112,24 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         uint128 startThreshold;
     }
 
-    /// @dev The launch's current (or last) period; `id` counts periods from 1.
+    /// @dev The launch's current (or last) period; `id` counts periods from 1. `drawnAt` is when the random word of
+    ///      its draw arrived.
     struct Period {
         uint32 id;
         uint8 status;
         uint64 start;
         uint16 tickets;
         uint64 requestedAt;
+        uint64 drawnAt;
     }
 
-    /// @dev Per launch and account, reused across periods: its tickets in `period`, and the last period it sold in.
+    /// @dev Per launch and account, reused across periods: its tickets in `period`, the last period it sold in, and
+    ///      the launch tokens its tickets' buys delivered in `period` (what it must still hold to win).
     struct Holder {
         uint32 period;
         uint16 tickets;
         uint32 soldPeriod;
+        uint128 bought;
     }
 
     /// @notice Chainlink VRF v2.5 settings (the registry's owner): the subscription is the platform's and this
@@ -155,6 +177,8 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         address indexed token, uint32 indexed period, uint256 requestId, uint256 tickets, bool byTime, uint256 gas
     );
     event RandomnessFulfilled(address indexed token, uint32 indexed period, uint256 requestId, uint256 word);
+    /// @notice The period's draw was abandoned after `DRAW_TIMEOUT` (`status`: 2 no answer, 3 no payout); no prizes.
+    event DrawAbandoned(address indexed token, uint32 indexed period, uint8 status);
     /// @notice The draw: `winners[i]` (ticket `ticketIndexes[i]`) won `amounts[i]` of quote, the big prize first.
     event Drawn(
         address indexed token,
@@ -209,7 +233,10 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
     // Trades
     // ---------------------------------------------------------------------------------------------------------
 
-    function _onTrade(address token, address trader, bool buy, uint256 quoteValue) internal override {
+    function _onTrade(address token, address trader, bool buy, uint256 quoteValue, uint256 memeAmount)
+        internal
+        override
+    {
         Period memory p = periods[token];
         if (!buy) {
             if (p.status == ACTIVE) _disqualify(token, p.id, trader);
@@ -221,7 +248,7 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
             if (!_eligible(token, trader)) return;
             uint256 pl = pool[token];
             if (pl < c.startThreshold) return;
-            p = Period(p.id + 1, ACTIVE, uint64(block.timestamp), 0, 0);
+            p = Period(p.id + 1, ACTIVE, uint64(block.timestamp), 0, 0, 0);
             emit PeriodStarted(token, p.id, pl);
         } else {
             if (p.status != ACTIVE || p.tickets >= c.tickets) return;
@@ -240,8 +267,11 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         periods[token] = p;
         tickets[token][index] = trader;
         Holder memory h = holders[token][trader];
-        if (h.period != p.id) (h.period, h.tickets) = (p.id, 0);
+        if (h.period != p.id) (h.period, h.tickets, h.bought) = (p.id, 0, 0);
         ++h.tickets;
+        // A launch's whole supply fits many times over.
+        // forge-lint: disable-next-line(unsafe-typecast)
+        h.bought += uint128(memeAmount);
         holders[token][trader] = h;
         emit TicketRecorded(token, p.id, trader, index, quoteValue);
     }
@@ -341,25 +371,46 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         if (p.status != DRAWING || requestOf[token] != requestId) return;
         wordOf[token] = randomWords[0];
         p.status = DRAWN;
+        p.drawnAt = uint64(block.timestamp);
         emit RandomnessFulfilled(token, p.id, requestId, randomWords[0]);
     }
 
-    /// @notice Draw the winners from the stored word and pay them; the period ends. Anyone may call it; a keeper is
-    ///         reimbursed from the pool.
-    function payout(address token) external nonReentrant {
+    /// @notice Draw the winners from the stored word and pay them; the period ends. A keeper for the first
+    ///         `KEEPER_WINDOW` after the word arrived (reimbursed from the pool), anyone after that.
+    /// @param minRewardRate For a keeper paying in the launch's reward token: the least reward-token units it accepts
+    ///        per `RATE_UNIT` units of quote. Zero, or any other caller, pays in quote.
+    function payout(address token, uint256 minRewardRate) external nonReentrant {
         _requireRegistered(token);
         Period memory p = periods[token];
         if (p.status != DRAWN) revert WrongStatus();
+        _requireTurn(p.drawnAt);
         _resolveCreator(token);
         Config memory c = configs[token];
         (address[] memory winners, uint256[] memory indexes) = _draw(token, p, c, wordOf[token]);
         (uint256[] memory amounts, uint256 gas, uint256 unawarded, uint256 left) = _prizes(token, c, winners.length);
-        periods[token] = Period(p.id, IDLE, p.start, 0, p.requestedAt);
+        periods[token] = Period(p.id, IDLE, p.start, 0, p.requestedAt, p.drawnAt);
         emit Drawn(token, p.id, winners, indexes, amounts, unawarded, gas, left);
         _reimburse(token, launches[token].quote, OP_PAYOUT, gas);
-        for (uint256 i; i < winners.length; ++i) {
-            _payPrize(token, winners[i], amounts[i], p.id, i == 0 ? KIND_BIG : KIND_SMALL);
+        uint8[] memory kinds = new uint8[](winners.length);
+        for (uint256 i; i < kinds.length; ++i) {
+            kinds[i] = i == 0 ? KIND_BIG : KIND_SMALL;
         }
+        _payPrizes(token, winners, amounts, kinds, p.id, minRewardRate);
+    }
+
+    /// @notice End a period whose draw got no answer within `DRAW_TIMEOUT` of its request, or no payout within
+    ///         `DRAW_TIMEOUT` of the answer (so the keeper's window and a long time for anyone's payout come first):
+    ///         no prizes, the tickets lapse, the pool stays for the next period. Anyone may call it. A late answer to
+    ///         the abandoned request is ignored.
+    function abandonDraw(address token) external nonReentrant {
+        Period memory p = periods[token];
+        uint256 since = p.status == DRAWN && p.drawnAt > p.requestedAt ? p.drawnAt : p.requestedAt;
+        if ((p.status != DRAWING && p.status != DRAWN) || block.timestamp < since + DRAW_TIMEOUT) {
+            revert WrongStatus();
+        }
+        delete requestToken[requestOf[token]];
+        periods[token] = Period(p.id, IDLE, p.start, 0, p.requestedAt, p.drawnAt);
+        emit DrawAbandoned(token, p.id, p.status);
     }
 
     /// @dev The prizes for `k` winners: the keeper's gas first (none for anyone else), then the payout share of the
@@ -389,8 +440,10 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
 
     /// @dev The period's winners in prize order (the big prize first) and their ticket indexes. Deterministic in the
     ///      word: prize `i`, attempt `a` takes the ticket at `keccak256(word, i, a) % tickets`; after `DRAW_ATTEMPTS`
-    ///      misses the tickets are scanned from `keccak256(word, i, tickets) % tickets`. Holders found ineligible are
-    ///      remembered within the call so each is checked once.
+    ///      the tickets are scanned once round from `keccak256(word, tickets) % tickets`. Every ticket is examined at most
+    ///      once in the call (a bit per ticket) and each examination is charged to `DRAW_BUDGET`: the work is bounded
+    ///      by the budget and the ticket count, never by how many holders are ineligible. The outcome depends on
+    ///      the word and the state only, never on the gas the caller sends.
     function _draw(address token, Period memory p, Config memory c, uint256 word)
         private
         view
@@ -398,9 +451,20 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
     {
         uint256 prizes = 1 + uint256(c.smallPrizes);
         Draw memory d = Draw(
-            token, p.id, word, p.tickets, new address[](prizes), new uint256[](prizes), 0, new address[](p.tickets), 0
+            token,
+            p.id,
+            word,
+            p.tickets,
+            new address[](prizes),
+            new uint256[](prizes),
+            0,
+            new uint256[]((uint256(p.tickets) + 255) / 256),
+            DRAW_BUDGET,
+            p.tickets == 0 ? 0 : uint256(keccak256(abi.encode(word, p.tickets))) % p.tickets,
+            0
         );
         for (uint256 i; i < prizes; ++i) {
+            // No winner means every ticket was examined or the budget ran out: nothing left for later prizes.
             if (!_pick(d, i)) break;
         }
         (winners, indexes) = (d.winners, d.indexes);
@@ -411,7 +475,8 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         }
     }
 
-    /// @dev A draw in progress: the winners so far and the holders already found ineligible.
+    /// @dev A draw in progress: the winners so far, the tickets already examined (one bit each) and the tickets it
+    ///      may still examine.
     struct Draw {
         address token;
         uint32 period;
@@ -420,36 +485,48 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         address[] winners;
         uint256[] indexes;
         uint256 k;
-        address[] rejected;
-        uint256 nRejected;
+        uint256[] seen;
+        uint256 budget;
+        /// @dev Where the fallback scan starts, and how many tickets it has passed (all prizes share one scan).
+        uint256 scanFrom;
+        uint256 scanned;
     }
 
-    /// @dev Prize `i`: up to `DRAW_ATTEMPTS` random tickets, then a scan from a random point. Returns whether a
+    /// @dev Prize `i`: up to `DRAW_ATTEMPTS` random tickets, then the scan, which goes on from where an earlier
+    ///      prize's scan stopped (what it passed has been examined), while the budget lasts. Returns whether a
     ///      winner was found (and records it).
     function _pick(Draw memory d, uint256 i) private view returns (bool) {
-        uint256 scanStart = uint256(keccak256(abi.encode(d.word, i, d.n))) % d.n;
-        for (uint256 a; a < DRAW_ATTEMPTS + d.n; ++a) {
-            uint256 idx = a < DRAW_ATTEMPTS
-                ? uint256(keccak256(abi.encode(d.word, i, a))) % d.n
-                : (scanStart + a - DRAW_ATTEMPTS) % d.n;
-            address cand = tickets[d.token][idx];
-            if (_listed(d.winners, d.k, cand) || _listed(d.rejected, d.nRejected, cand)) continue;
-            if (holders[d.token][cand].soldPeriod == d.period || !_eligible(d.token, cand)) {
-                d.rejected[d.nRejected++] = cand;
-                continue;
-            }
-            d.winners[d.k] = cand;
-            d.indexes[d.k++] = idx;
-            return true;
+        if (d.n == 0) return false;
+        for (uint256 a; a < DRAW_ATTEMPTS; ++a) {
+            if (_examine(d, uint256(keccak256(abi.encode(d.word, i, a))) % d.n)) return true;
+        }
+        while (d.scanned < d.n && d.budget != 0) {
+            if (_examine(d, (d.scanFrom + d.scanned++) % d.n)) return true;
         }
         return false;
     }
 
-    function _listed(address[] memory list, uint256 n, address a) private pure returns (bool) {
-        for (uint256 i; i < n; ++i) {
-            if (list[i] == a) return true;
+    /// @dev Examines the ticket at `idx` unless it was examined before or the budget is spent: its holder wins when
+    ///      it did not sell in the period, has not won in this draw, is eligible and still holds what its tickets'
+    ///      buys delivered. The first two are known from storage already read and cost little; the rest read the
+    ///      launch token.
+    function _examine(Draw memory d, uint256 idx) private view returns (bool) {
+        // forge-lint: disable-next-line(incorrect-shift)
+        uint256 bit = 1 << (idx & 255);
+        if (d.budget == 0 || d.seen[idx >> 8] & bit != 0) return false;
+        d.seen[idx >> 8] |= bit;
+        address cand = tickets[d.token][idx];
+        Holder memory h = holders[d.token][cand];
+        bool cheap = h.soldPeriod == d.period;
+        for (uint256 j; j < d.k && !cheap; ++j) {
+            cheap = d.winners[j] == cand;
         }
-        return false;
+        uint256 cost = cheap ? SOLD_COST : CHECK_COST;
+        d.budget = d.budget > cost ? d.budget - cost : 0;
+        if (cheap || !_eligible(d.token, cand) || !_holds(d.token, cand, h.bought)) return false;
+        d.winners[d.k] = cand;
+        d.indexes[d.k++] = idx;
+        return true;
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -509,6 +586,15 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         Holder memory h = holders[token][account];
         if (h.period == id && id != 0) count = h.tickets;
         sold = h.soldPeriod == id && id != 0;
+    }
+
+    /// @notice The launch tokens `account`'s tickets of the current period were bought with (what it must hold at
+    ///         the payout), and whether it holds them now.
+    function holdingOf(address token, address account) external view returns (uint256 bought, bool holds) {
+        uint32 id = periods[token].id;
+        Holder memory h = holders[token][account];
+        if (h.period == id && id != 0) bought = h.bought;
+        holds = _holds(token, account, bought);
     }
 
     function ticketAt(address token, uint256 index) external view returns (address) {

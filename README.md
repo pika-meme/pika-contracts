@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Protocol **12**, contracts **v13.1.0**, exported from `johnyjt/pika` commit `9a532908`.
+Protocol **12**, contracts **v13.2.0**, exported from `johnyjt/pika` commit `b452496a`.
 This repository contains the source and focused tests submitted for OpenFour review, and the BSC mainnet deployment
 (next section). It does not contain production credentials, server code, or operational tooling. The descriptions below
 refer to this source snapshot.
@@ -45,8 +45,9 @@ Core `0xebe7b6C1089D9F72aD07f34E36d898e44E5e27f3`.
 one of the Safes (never the deployer or the keeper) and let the keeper be the deployer, which keeps only the keeper role
 after the deployment; the fork test covers that shape. The mainnet fork tests pass.
 
-**Not deployed: the v13.1.0 additions.** The hook's trade feed and the FOMOX / LUCKYX templates (see "v13.1.0 changes
-since v13.0.0") are not deployed on mainnet or any other network. The mainnet hook above is the v13.0.0 hook without the
+**Not deployed: the v13.1.0 additions and their v13.2.0 fixes.** The hook's trade feed and the FOMOX / LUCKYX templates
+(see "v13.1.0 changes since v13.0.0" and "v13.2.0 changes since v13.1.0") are not deployed on mainnet; a BSC testnet
+deployment of the v13.1.0 version exists for trials only. The mainnet hook above is the v13.0.0 hook without the
 feed, the app registry lists only the three default templates, and no live contract has been changed for them.
 
 ## Review scope
@@ -123,8 +124,59 @@ configured official position manager and Infinity contracts. The pool uses tick 
   Full-range liquidity is open to third parties; other ranges must be created by the launch's order manager, which
   charges order fees on claim. A fully converted order can convert back until `settle` removes its position.
 - Since v13.1.0 a hook can also report every launch-pool swap to at most two of the launch's trade apps (FOMOX,
-  LUCKYX), after the fees are taken, each with a fixed 250,000 gas stipend inside `try`; a failing app never fails the
-  swap. Launches without such apps pay nothing extra per swap. See "v13.1.0 changes since v13.0.0".
+  LUCKYX), after the fees are taken, each with a fixed gas stipend (300,000 since v13.2.0, 250,000 in v13.1.0) inside
+  `try`; a failing app never fails the swap. Launches without such apps pay nothing extra per swap. See "v13.1.0
+  changes since v13.0.0".
+
+## v13.2.0 changes since v13.1.0
+
+Fixes to the FOMOX / LUCKYX templates and the hook feed after an internal fund-safety audit of v13.1.0 (2026-11-30:
+three high and two medium findings, all in the prize templates). **The four reviewed contracts did not change**: their
+sources, the files they compile and their Hardhat release bytecode, metadata hash included, are identical to v13.0.0.
+Nothing of v13.1.0 or v13.2.0 is on mainnet.
+
+- **Hook trade feed, generation 2 (`TRADE_FEED_VERSION = 2`).** `IPikaTradeApp.onTrade` takes a fifth argument,
+  `memeAmount`: what a buy delivers in the launch token (the pool's output less the project fee), what the pool took
+  in a sell. `TRADE_FEED_GAS` goes from 250,000 to 300,000 (FOMOX's costliest report takes about 210,000 from cold
+  storage). Nothing else in the hook changed; swaps, fees and limit orders are as in v13.1.0.
+- **Reward tokens (`PikaPrizeAppBase`).** v13.1.0 swapped prizes into a creator-chosen token for any caller, guarded
+  by the PancakeSwap pair's spot price in the same transaction, and derived what the swap spent from a balance
+  difference. A caller could move that price around its own `settle` and take the winners' prizes; a hostile token
+  could push another launch's fees into the template mid-swap and have them paid out twice, or make every settlement
+  revert. Now a launch may name only a token on the registry owner's list (`setRewardToken`, `rewardTokenAllowed`);
+  prizes are swapped only when a registry keeper calls and names the least it accepts per unit of quote
+  (`minRewardRate`, scaled by `RATE_UNIT`), in one swap per call to the template itself, then shared pro rata; anyone
+  else's call, a keeper's call without a rate, a delisted token and a failed swap pay the quote. A successful swap
+  spent its input; no balance is read back. `_book` (the `onProjectFee` booking) reverts while the template holds
+  its reentrancy lock.
+- **Keeper window.** For `KEEPER_WINDOW` (10 minutes) after a FOMOX deadline, a FOMOX settlement or the arrival of a
+  LUCKYX random word, only a registry keeper may call `settle`, `distribute` and `payout`; anyone may afterwards.
+  Their signatures gained `minRewardRate`.
+- **Holding.** An account ranks, shares or wins only while its balance of the launch token is at least what its
+  counted buys of the round or period delivered (`boughtOf` in FOMOX, `Holder.bought` / `holdingOf` in LUCKYX). In
+  v13.1.0 only a reported sale disqualified, so tokens passed to another address and sold there kept rank and tickets.
+  A buy by an address without code that is not `tx.origin` (a contract trading from its constructor) is ignored.
+- **Bounded LUCKYX draw.** v13.1.0's payout compared every ticket against a list of rejected holders (quadratic) and
+  passed BNB Chain's 16,777,216 gas per transaction with a few hundred ineligible holders, leaving the period drawn
+  for good. Now each ticket is examined at most once per payout (a bit per ticket) under a fixed budget
+  (`DRAW_BUDGET` 500: a ticket whose holder sold costs 1, any other 3) with one fallback scan shared by all prizes;
+  the outcome depends on the word and chain state only. Worst measured payout, in a transaction of its own with cold
+  storage: 2,974,712 gas, sized for a keeper that sends at most 5,000,000. Prizes the budget does not reach stay in
+  the pool (with 1,000 tickets of which 95% sold, about 70% of the prizes are awarded). `abandonDraw` lets anyone
+  end, without prizes, a period whose draw got no answer within `DRAW_TIMEOUT` (24 hours) of its request, or no
+  payout within the same time of the answer.
+- **Versions and storage.** Both templates are `VERSION` 2. Storage is append-only against v13.1.0: the list takes one
+  slot of the shared gap, FOMOX appends `boughtOf`, and the new fields of `Distribution`, `Period` and `Holder` sit in
+  slots those structs already used. New events: `RewardTokenSet`, `DrawAbandoned`.
+- **Not changed** (known, low severity): trades through other routers are booked under `tx.origin`; a disqualified
+  address buying 32 times can leave a FOMOX round without winners; a full LUCKYX period draws whatever the pool holds;
+  parameter bounds in quote terms are checked off chain.
+- **Known limit of the holding rule.** Holding is read when a round is settled or a draw is paid. In LUCKYX the random
+  word is public before the payout, so a player using one wallet per ticket can leave them all empty and move one
+  ticket's tokens into the drawn wallet afterwards: the rule costs such a player nothing. Taking every ticket of a
+  period is within the rules in any case; whether it pays is a matter of the launch's minimum buy, fees and start
+  threshold, not of eligibility. For FOMOX, ranks and weights are per address and need that address to hold all it
+  bought in the round.
 
 ## v13.1.0 changes since v13.0.0
 
@@ -317,9 +369,11 @@ reservation refunds credit the swap caller's vault delta; treasury and creator f
 - The platform's separate upgrade authority can upgrade shared App proxies, including for existing launches.
   A faulty holder-book upgrade can block transfers; pausing a sink does not bypass holder accounting or stop claims.
 - Guardian powers only tighten: stop creation, revoke a keeper, disable a template or pause its trading entries.
-- The FOMOX / LUCKYX templates (v13.1.0, not deployed) give the registry owner only their gas recipient, per-quote gas
-  fees and LUCKYX's VRF settings; any reimbursement is capped at 10% of a pool per operation. Their keeper is trusted
-  to pick honest minimum outputs when it converts meme fees, and to settle soon after a deadline; it cannot take a pool.
+- The FOMOX / LUCKYX templates (v13.2.0, not on mainnet) give the registry owner only their gas recipient, per-quote
+  gas fees, the list of reward tokens and LUCKYX's VRF settings; any reimbursement is capped at 10% of a pool per
+  operation. Their keeper is trusted to pick honest minimum outputs when it converts meme fees and when it pays prizes
+  in a reward token (a rate too low leaves room for a sandwich), and to settle within its 10-minute window; it cannot
+  take a pool.
 - Mainnet deployment scripts currently specify **zero owner and upgrade delay**, with Safe threshold checks; the guardian may be a Safe and the keeper may be the deployer (see "BSC mainnet deployment").
   This is a governance choice, not an enforced response window. Live permissions must be checked separately.
 
@@ -378,6 +432,23 @@ an audit of OpenFour's closed-source internals. Gas depends on the selected apps
 `test_GasOnRealCore --isolate` for this release rather than gas figures from earlier releases.
 
 ## Validation of this snapshot
+
+On 2026-11-30 (v13.2.0), a fresh clone with pinned submodules, populated from the `b452496a` export (its `src/` checked
+file by file against the main repository), passed:
+
+- Hardhat dual-compiler build (`--concurrency 1`): **128 files**. `PikaToken` (21,397 bytes), `PikaTokenModule`
+  (5,510), `PikaMigrateModule` (4,080) and `PikaLaunchFactory` (21,697) have the sizes of the v13.0.0 build; their
+  sources and every file they compile are unchanged since v13.1.0 (`git diff v13.1.0 -- src` touches only
+  `PikaHook.sol`, the three prize templates and `IPikaTradeApps.sol`). `PikaHook` is 9,607 bytes, `PikaFomoxApp`
+  22,818, `PikaLuckyxApp` 23,771.
+- Lite profile: **121 passed**.
+- Default release profile: **129 passed, 3 skipped** (the real-chain suites, then enabled separately).
+- BSC mainnet fork: **9 passed** (Core, the full deployment with the new hook, the curve/trade modules).
+- BSC testnet real-Core fork: **8 passed** with `--isolate`, through `https://bsc-testnet-dataseed.bnbchain.org`. Only
+  local fork state changed; nothing was broadcast.
+- In the main repository (the prize templates' own tests are not exported): 407 lite tests, the templates' 30-test
+  suite and 39 audit regressions under the release build, the mainnet rollout fork test
+  (`PikaPrizeAppsLiveFork.t.sol`) and the reward-token regression against the real PancakeSwap V2 router.
 
 On 2026-11-29 (v13.1.0), a fresh clone with pinned submodules, populated from the `9a532908` export (its `src/` checked
 file by file against the main repository), passed:
@@ -439,11 +510,11 @@ On 2026-11-08 (v12.11.0), a fresh clone populated from the `ad23ca8` export with
 - No app source or storage declarations changed from v12.10.0. The hub changes constants, validation and getter
   functions only; its storage declarations are unchanged.
 
-The table below is the v13.1.0 (2026-11-29) testnet fork's `test_GasOnRealCore --isolate` measurement, with
+The table below is the v13.2.0 (2026-11-30) testnet fork's `test_GasOnRealCore --isolate` measurement, with
 v12.12.1 (2026-11-08) for comparison; the budget buy that graduates now also lets the hook look for trade feeds.
 It is a reproducible test scenario, not a bound for arbitrary apps, balances, calldata or network state.
 
-| Step | v13.1.0 gas | v12.12.1 gas |
+| Step | v13.2.0 gas | v12.12.1 gas |
 | --- | ---: | ---: |
 | Create with dividend app, no first buy | 3,325,102 | 3,324,926 |
 | Create without apps | 3,078,353 | 3,078,189 |
@@ -451,5 +522,5 @@ It is a reproducible test scenario, not a bound for arbitrary apps, balances, ca
 | Amount buy, new holder | 517,255 | 517,255 |
 | Amount buy, existing holder | 483,055 | 483,055 |
 | Sell | 454,343 | 454,343 |
-| Budget buy that graduates | 1,740,792 | 1,729,203 |
-| Amount buy without apps, new holder | 484,557 | 484,557 |
+| Budget buy that graduates | 1,740,311 | 1,729,203 |
+| Amount buy without apps, new holder | 484,545 | 484,557 |

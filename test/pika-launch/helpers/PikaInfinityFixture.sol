@@ -372,7 +372,8 @@ abstract contract PikaInfinityFixture is PikaLpHelpers {
         internal
         returns (uint256 spent, uint256 out)
     {
-        vm.startPrank(who);
+        // `who` sends the transaction itself (the trade apps tell a wallet from a contract being built by that).
+        vm.startPrank(who, who);
         IERC20(sell ? address(token) : _poolQuote(token)).forceApprove(address(router), type(uint256).max);
         (spent, out) = router.swap(_swapParams(token, sell, input, who));
         vm.stopPrank();

@@ -64,7 +64,8 @@ interface IPikaTraderContext {
 ///      books the matching credit when the callback returns. The token's fee rates are read once per swap, before
 ///      it, and kept in transient storage for the callback after it.
 ///
-///      Trade feed (generation 1, 2026-11-29, for the FOMOX and LUCKYX app templates): when the hub registers a launch
+///      Trade feed (generation 2, 2026-11-30, for the FOMOX and LUCKYX app templates; generation 1 did not report
+///      the trade's size in the launch token): when the hub registers a launch
 ///      pool at graduation, the hook asks each notified fee slot of the launch whether it wants the launch's trades
 ///      (`IPikaTradeApp.tradeFeed`, a bounded static call; a template without it is skipped) and remembers at most
 ///      `MAX_TRADE_FEEDS` of them. After every swap on that pool, once the fees are taken and booked, it reports the
@@ -82,13 +83,14 @@ contract PikaHook is ICLHooks, PikaFactoryBound, IPikaHook {
     /// @notice Interface generation required by the current component release.
     uint32 public constant FEE_PROTOCOL_VERSION = 5;
     /// @notice Generation of the per-trade app feed (`IPikaTradeApp`); hooks without it have none.
-    uint32 public constant TRADE_FEED_VERSION = 1;
+    uint32 public constant TRADE_FEED_VERSION = 2;
     /// @notice Trade feeds a launch may have: FOMOX and LUCKYX, the two trade apps a launch may bind.
     uint256 public constant MAX_TRADE_FEEDS = 2;
-    /// @notice Gas each feed gets per trade. FOMOX's worst case, the buy that opens a round (six new storage slots:
-    ///      round, ring, player, entry list and entry, round weight), measured about 155k in `PikaPrizeApps.t.sol`;
-    ///      LUCKYX's about 90k. Only what a feed uses is paid; the rest is a gas-limit requirement.
-    uint256 public constant TRADE_FEED_GAS = 250_000;
+    /// @notice Gas each feed gets per trade. FOMOX's worst case, the buy that opens a round (seven new storage slots:
+    ///      round, ring, player, entry list and entry, round weight, what the buyer bought), takes about 210,000 from
+    ///      cold storage; LUCKYX's about 90,000. Only what a feed uses is paid; the rest is a gas-limit requirement.
+    ///      Generation 1 gave 250,000.
+    uint256 public constant TRADE_FEED_GAS = 300_000;
     /// @dev Gas for asking a fee slot whether it wants the feed, at graduation.
     uint256 private constant TRADE_FEED_PROBE_GAS = 30_000;
     /// @dev Gas the hook keeps for itself around each feed call (the call, the `try` and the event on failure).
@@ -427,6 +429,9 @@ contract PikaHook is ICLHooks, PikaFactoryBound, IPikaHook {
         /// @dev The trade's size in quote for the trade feed: a buy's quote paid (the pool's input plus the platform
         ///      fee), a sell's gross quote output.
         uint256 value;
+        /// @dev The trade's size in meme for the trade feed: what a buy delivers (the pool's output less the project
+        ///      fee), what the pool took in a sell.
+        uint256 memeValue;
     }
 
     function afterSwap(
@@ -472,7 +477,7 @@ contract PikaHook is ICLHooks, PikaFactoryBound, IPikaHook {
         for (uint256 i; i < n; ++i) {
             address target = feeds[w.token][i];
             if (gasleft() < TRADE_FEED_GAS * 64 / 63 + TRADE_FEED_OVERHEAD) revert InsufficientGasForApps();
-            try IPikaTradeApp(target).onTrade{ gas: TRADE_FEED_GAS }(w.token, trader, buy, w.value) { }
+            try IPikaTradeApp(target).onTrade{ gas: TRADE_FEED_GAS }(w.token, trader, buy, w.value, w.memeValue) { }
             catch {
                 emit TradeFeedFailed(w.token, target);
             }
@@ -508,6 +513,7 @@ contract PikaHook is ICLHooks, PikaFactoryBound, IPikaHook {
         }
         uint256 platform = Math.min(PikaFeeMath.feeAt(w.gross, w.terms.platformBps), fee);
         w.value = w.gross;
+        w.memeValue = w.taken;
         _take(w.t, w.quote, fee);
         w.t.notifyPoolFee(w.sender, false, platform, fee - platform, w.gross);
     }
@@ -541,6 +547,7 @@ contract PikaHook is ICLHooks, PikaFactoryBound, IPikaHook {
             hookDelta = int128(uint128(platform));
         }
         w.value = w.taken + platform;
+        w.memeValue = w.gross - project;
         _take(w.t, w.quote, platform);
         _take(w.t, w.meme, project);
         w.t.notifyPoolFee(w.sender, true, platform, project, w.gross);

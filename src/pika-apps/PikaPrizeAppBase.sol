@@ -22,7 +22,7 @@ interface IPikaPrizeHub {
     function coreRecord(address token) external view returns (OpenFourTypes.RuntimeConfig memory);
 }
 
-/// @notice PancakeSwap V2, for paying prizes in a creator-chosen reward token.
+/// @notice PancakeSwap V2, for paying prizes in the launch's reward token.
 interface IPikaV2Router {
     function factory() external view returns (address);
     function swapExactTokensForTokensSupportingFeeOnTransferTokens(
@@ -45,25 +45,41 @@ interface IPikaV2Pair {
 
 /// @notice What the two prize templates (FOMOX, LUCKYX; docs/PIKA_APPS_FOMOX_LUCKYX.md) share: the prize pool of each
 ///         launch in its quote asset, the trade feed from the launch hook, the conversion of meme fees, the gas the
-///         platform takes back from the pool for its keeper operations, and paying prizes (in a reward token the creator
-///         chose, or in quote) so that no recipient can ever block a settlement.
+///         platform takes back from the pool for its keeper operations, and paying prizes (in quote, or in the launch's
+///         reward token when a keeper pays) so that no recipient can ever block a settlement.
 /// @dev Fees arrive through the launch's fee slot like every contract template (`onProjectFee`): a sell's share in
 ///      quote joins the pool at once; a buy's share is meme and waits (`pendingMeme`) until a keeper sells it on the
 ///      launch's own pool (`convert`, through the launch router, like the sinks' dispatches). Only quote is ever a
 ///      prize. Nobody can take the pool: there is no owner withdrawal and the creator has no entry at all; the
 ///      registry's owner (the platform timelock) only sets the keeper gas fees, which every operation caps at
-///      `MAX_GAS_SHARE_BPS` of the pool (`_gasFee`), the gas recipient and, for LUCKYX, the VRF settings. Payments that
-///      fail (a blacklisting or reverting recipient or token) are credited to the recipient (`owed`, `claim`) instead of
-///      blocking anything. Entries that move funds hold the reentrancy lock; while it is held, trades reported by the
-///      hook are ignored (the template's own conversion swaps, a reward token calling back).
+///      `MAX_GAS_SHARE_BPS` of the pool (`_gasFee`), the gas recipient, the reward tokens a launch may choose from and,
+///      for LUCKYX, the VRF settings. Payments that fail (a blacklisting or reverting recipient or token) are credited
+///      to the recipient (`owed`, `claim`) instead of blocking anything. Entries that move funds hold the reentrancy
+///      lock; while it is held, trades reported by the hook are ignored (the template's own conversion swaps) and a
+///      fee push is refused (`_book`), so nothing can change the books in the middle of a payment.
+///
+///      Reward tokens (audit 2026-11-30, H-1, H-2, M-1): a launch may name one only from the platform's list
+///      (`rewardTokenAllowed`), and prizes are swapped into it only when a keeper pays and names the least it accepts
+///      per unit of quote (`minRewardRate`, from a reference price the caller cannot move). Anyone else's call, a
+///      keeper's call without a rate, a token taken off the list and a swap that fails all pay in quote. One swap
+///      covers every prize of the call; the quote it spends is the amount handed to the router, never read back from
+///      a balance.
+///
+///      Holding (audit 2026-11-30, M-2): the hook reports what each buy delivered; an account wins or shares only
+///      while its balance of the launch token is at least what it bought in the round or period (`_holds`), so
+///      passing the tokens on to be sold elsewhere forfeits like a sale. For `KEEPER_WINDOW` after a round or draw
+///      is due only a keeper may settle it, so that balance cannot be borrowed for the length of the caller's own
+///      transaction; after it anyone may.
 abstract contract PikaPrizeAppBase is PikaAppBase, IPikaTradeApp {
     using SafeERC20 for IERC20;
 
     uint256 internal constant BPS = 10_000;
     /// @notice The most one keeper operation takes from a launch's pool for gas: 10%.
     uint256 public constant MAX_GAS_SHARE_BPS = 1000;
-    /// @notice A reward-token payout must get at least the pool's spot price less this (10%), or it is paid in quote.
-    uint256 public constant REWARD_SLIPPAGE_BPS = 1000;
+    /// @notice How long after a round or a draw is due only a keeper may settle or pay it; anyone may afterwards.
+    uint256 public constant KEEPER_WINDOW = 10 minutes;
+    /// @notice The unit of `minRewardRate`: reward-token units per this many units of quote.
+    uint256 public constant RATE_UNIT = 1e18;
     /// @dev Gas for one reward-token swap and for one token transfer to a recipient: a token that burns gas cannot
     ///      stop a settlement.
     uint256 internal constant REWARD_SWAP_GAS = 500_000;
@@ -104,8 +120,10 @@ abstract contract PikaPrizeAppBase is PikaAppBase, IPikaTradeApp {
     /// @notice Payments that could not be delivered, per asset and recipient, for `claim`.
     mapping(address asset => mapping(address account => uint256)) public owed;
     mapping(address asset => uint256) public totalOwed;
-    /// @dev Room for later shared fields.
-    uint256[40] private __prizeGap;
+    /// @notice The reward tokens a launch may choose (the registry's owner keeps the list).
+    mapping(address reward => bool) public rewardTokenAllowed;
+    /// @dev Room for later shared fields (39: `rewardTokenAllowed` took one).
+    uint256[39] private __prizeGap;
 
     error NotKeeper();
     error NotOwner();
@@ -114,9 +132,11 @@ abstract contract PikaPrizeAppBase is PikaAppBase, IPikaTradeApp {
     error MissingMinimumOutput();
     error SwapPreview(uint256 output);
     error InsufficientGas();
+    error RewardShort();
 
     event QuoteFeesSet(address indexed quote, uint96 op, uint96 transfer, uint96 vrf, uint96 minPrize);
     event GasRecipientSet(address indexed recipient);
+    event RewardTokenSet(address indexed reward, bool allowed);
     /// @notice Buy-fee meme sold on the launch pool into the prize pool.
     event Converted(address indexed token, uint256 memeIn, uint256 quoteOut, uint256 pool);
     /// @notice The pool paid `amount` of quote to `recipient` for a keeper operation (`op`: 1 settle, 2 distribute,
@@ -166,6 +186,17 @@ abstract contract PikaPrizeAppBase is PikaAppBase, IPikaTradeApp {
         emit GasRecipientSet(recipient);
     }
 
+    /// @notice Put `reward` on or take it off the list of reward tokens. Only listed tokens can be chosen at
+    ///         creation; a launch whose token leaves the list is paid in quote from then on. List plain ERC20s only
+    ///         (no transfer fee, no rebasing, no hooks on transfer) with a deep PancakeSwap V2 pair against the
+    ///         quotes they will be paired with.
+    function setRewardToken(address reward, bool allowed) external {
+        _requireOwner();
+        if (allowed && reward.code.length == 0) revert InvalidParams();
+        rewardTokenAllowed[reward] = allowed;
+        emit RewardTokenSet(reward, allowed);
+    }
+
     // ---------------------------------------------------------------------------------------------------------
     // Fees and the trade feed
     // ---------------------------------------------------------------------------------------------------------
@@ -176,27 +207,37 @@ abstract contract PikaPrizeAppBase is PikaAppBase, IPikaTradeApp {
 
     /// @inheritdoc IPikaTradeApp
     /// @dev Only the launch's own hook. Ignored while this template is in one of its own entries (its conversion swap
-    ///      on the pool, a reward token calling back during a payout).
-    function onTrade(address token, address trader, bool buy, uint256 quoteValue) external {
+    ///      on the pool). A buy by an address without code that did not send the transaction is ignored too: that is
+    ///      a contract trading from its constructor, which would pass for a wallet now and never be payable.
+    function onTrade(address token, address trader, bool buy, uint256 quoteValue, uint256 memeAmount) external {
         if (!registered[token] || msg.sender != IPikaPrizeToken(token).hook()) revert Unauthorized();
         if (_reentrancyGuardEntered()) return;
-        _onTrade(token, trader, buy, quoteValue);
+        if (buy && trader.code.length == 0 && trader != tx.origin) return;
+        _onTrade(token, trader, buy, quoteValue, memeAmount);
     }
 
-    function _onTrade(address token, address trader, bool buy, uint256 quoteValue) internal virtual;
+    function _onTrade(address token, address trader, bool buy, uint256 quoteValue, uint256 memeAmount)
+        internal
+        virtual;
 
-    /// @dev Sell fees are quote and join the pool; buy fees are meme and wait for `convert`.
+    /// @dev Sell fees are quote and join the pool; buy fees are meme and wait for `convert`. Refused while one of
+    ///      this template's entries is running: no path of the template pushes a launch's fees, so a push arriving
+    ///      then comes from a token called in the middle of a payment (audit 2026-11-30, H-2). The push reverts and
+    ///      the fees stay booked in the launch token for the next one.
     function _book(address token, address asset, uint256 amount) internal override {
+        if (_reentrancyGuardEntered()) revert Unauthorized();
         if (asset == token) pendingMeme[token] += amount;
         else pool[token] += amount;
     }
 
-    /// @dev Registration common to both templates: the quote and the reward token, which must be a contract with a
-    ///      PancakeSwap V2 pair against the quote holding reserves.
+    /// @dev Registration common to both templates: the quote and the reward token, which must be on the platform's
+    ///      list and have a PancakeSwap V2 pair against the quote holding reserves.
     function _registerLaunch(address token, address rewardToken) internal {
         address quote = _quote(token);
         if (rewardToken != address(0)) {
-            if (rewardToken.code.length == 0 || rewardToken == quote || rewardToken == token) revert InvalidParams();
+            if (!rewardTokenAllowed[rewardToken] || rewardToken == quote || rewardToken == token) {
+                revert InvalidParams();
+            }
             address pair = v2Factory.getPair(quote, rewardToken);
             if (pair == address(0)) revert InvalidParams();
             (uint112 r0, uint112 r1,) = IPikaV2Pair(pair).getReserves();
@@ -274,9 +315,22 @@ abstract contract PikaPrizeAppBase is PikaAppBase, IPikaTradeApp {
     // Who may win
     // ---------------------------------------------------------------------------------------------------------
 
-    /// @dev Keeper operations are reimbursed; anyone else may run settlements and payouts for free.
+    /// @dev Keeper operations are reimbursed; anyone else may run settlements and payouts for free once the
+    ///      keeper's window has passed.
     function _isKeeper(address account) internal view returns (bool) {
         return IPikaAppRegistry(registry).keepers(account);
+    }
+
+    /// @dev Until `KEEPER_WINDOW` after `since` (when the round or draw became due) only a keeper may go on: the
+    ///      holding check reads balances as they are in the settling transaction, and a keeper's transaction is not
+    ///      one a participant can wrap its own trades around.
+    function _requireTurn(uint256 since) internal view {
+        if (block.timestamp < since + KEEPER_WINDOW && !_isKeeper(msg.sender)) revert NotKeeper();
+    }
+
+    /// @dev Whether `account` still holds the `bought` launch tokens its counted buys delivered.
+    function _holds(address token, address account, uint256 bought) internal view returns (bool) {
+        return bought == 0 || IPikaAppToken(token).balanceOf(account) >= bought;
     }
 
     function _requireKeeperCaller() internal view {
@@ -339,63 +393,82 @@ abstract contract PikaPrizeAppBase is PikaAppBase, IPikaTradeApp {
         emit GasReimbursed(token, to, op, amount);
     }
 
-    /// @dev Pays `amount` of quote as a prize: swapped into the launch's reward token straight to `to` when it has one,
-    ///      at no less than the V2 pair's spot price less `REWARD_SLIPPAGE_BPS`; in quote when it has none or the swap
-    ///      fails for any reason. A quote transfer that fails is credited (`owed`).
-    function _payPrize(address token, address to, uint256 amount, uint32 round, uint8 kind) internal {
-        if (amount == 0) return;
-        Launch memory l = launches[token];
-        if (l.rewardToken != address(0)) {
-            (bool ok, uint256 got, uint256 unspent) = _swapToReward(l.quote, l.rewardToken, amount, to);
-            if (ok) {
-                // The router spends exactly its input; should it ever take less, the rest goes out in quote.
-                _sendOrCredit(l.quote, to, unspent);
-                emit PrizePaid(token, to, round, kind, amount - unspent, l.rewardToken, got);
-                return;
-            }
-        }
-        _sendOrCredit(l.quote, to, amount);
-        emit PrizePaid(token, to, round, kind, amount, l.quote, amount);
+    /// @dev The reward token this call pays in, zero for quote: only a keeper's call naming a rate, for a launch
+    ///      whose reward token is still listed.
+    function _rewardFor(address token, uint256 minRewardRate) internal view returns (address reward) {
+        if (minRewardRate == 0 || !_isKeeper(msg.sender)) return address(0);
+        reward = launches[token].rewardToken;
+        if (reward != address(0) && !rewardTokenAllowed[reward]) reward = address(0);
     }
 
-    /// @dev One PancakeSwap V2 swap of `amount` quote into `reward`, to `to`, guarded by the pair's spot price less
-    ///      `REWARD_SLIPPAGE_BPS`, with capped gas. Returns whether it went through, what `to` received (as its
-    ///      balance reads; zero if the token cannot tell) and the quote the router did not spend (zero for Pancake's).
-    ///      Any failure leaves the quote here, its allowance reset.
-    function _swapToReward(address quote, address reward, uint256 amount, address to)
+    /// @dev Pays `amounts[i]` of quote to `to[i]` as prizes of `kinds[i]`: in the launch's reward token when
+    ///      `_rewardFor` says so and one swap of their total goes through at `minRewardRate` or better, each taking
+    ///      its share of what the swap gave (the first paid also the rounding); in quote otherwise. A transfer that
+    ///      fails is credited (`owed`).
+    function _payPrizes(
+        address token,
+        address[] memory to,
+        uint256[] memory amounts,
+        uint8[] memory kinds,
+        uint32 round,
+        uint256 minRewardRate
+    ) internal {
+        uint256 total;
+        for (uint256 i; i < to.length; ++i) {
+            total += amounts[i];
+        }
+        if (total == 0) return;
+        address asset = launches[token].quote;
+        uint256 got = total;
+        address reward = _rewardFor(token, minRewardRate);
+        if (reward != address(0)) {
+            (bool ok, uint256 out) = _swapToReward(asset, reward, total, minRewardRate);
+            if (ok) (asset, got) = (reward, out);
+        }
+        // `got` of `asset` is shared like the quote amounts; in quote the shares are the amounts themselves.
+        uint256 dust = got;
+        for (uint256 i; i < to.length; ++i) {
+            dust -= Math.mulDiv(got, amounts[i], total);
+        }
+        for (uint256 i; i < to.length; ++i) {
+            if (amounts[i] == 0) continue;
+            uint256 r = Math.mulDiv(got, amounts[i], total) + dust;
+            dust = 0;
+            _sendOrCredit(asset, to[i], r);
+            emit PrizePaid(token, to[i], round, kinds[i], amounts[i], asset, r);
+        }
+    }
+
+    /// @dev One PancakeSwap V2 swap of `amount` quote into `reward`, to this contract, for at least
+    ///      `amount * minRewardRate / RATE_UNIT`, with capped gas. Returns whether it went through and what arrived
+    ///      (at least that minimum, or the call reverts).
+    ///      The router pulls exactly its input or reverts, so a swap that went through spent `amount` and one that
+    ///      did not spent nothing; the quote balance is not read (a balance can move for other reasons). Any failure
+    ///      leaves the quote here, its allowance reset.
+    function _swapToReward(address quote, address reward, uint256 amount, uint256 minRewardRate)
         internal
-        returns (bool ok, uint256 got, uint256 unspent)
+        returns (bool ok, uint256 got)
     {
-        uint256 minOut = _spotOut(quote, reward, amount) * (BPS - REWARD_SLIPPAGE_BPS) / BPS;
-        if (minOut == 0) return (false, 0, 0);
-        (bool known, uint256 before) = _balanceOf(reward, to);
-        uint256 quoteBefore = IERC20(quote).balanceOf(address(this));
+        uint256 minOut = Math.mulDiv(amount, minRewardRate, RATE_UNIT);
+        (bool known, uint256 before) = _balanceOf(reward, address(this));
+        if (minOut == 0 || !known) return (false, 0);
         IERC20(quote).forceApprove(address(v2Router), amount);
         address[] memory path = new address[](2);
         (path[0], path[1]) = (quote, reward);
         _requireGas(REWARD_SWAP_GAS);
         try v2Router.swapExactTokensForTokensSupportingFeeOnTransferTokens{ gas: REWARD_SWAP_GAS }(
-            amount, minOut, path, to, block.timestamp
+            amount, minOut, path, address(this), block.timestamp
         ) {
             ok = true;
-            uint256 spent = quoteBefore - IERC20(quote).balanceOf(address(this));
-            unspent = spent < amount ? amount - spent : 0;
         } catch { }
         IERC20(quote).forceApprove(address(v2Router), 0);
-        if (ok && known) {
-            (bool known2, uint256 afterBal) = _balanceOf(reward, to);
-            if (known2 && afterBal > before) got = afterBal - before;
+        if (ok) {
+            // The router checked the same balance for `minOut`; a token that answers otherwise now is not one to
+            // pay with. The revert undoes the swap, and the caller settles again without a rate (in quote).
+            (bool known2, uint256 afterBal) = _balanceOf(reward, address(this));
+            if (!known2 || afterBal < before + minOut) revert RewardShort();
+            got = afterBal - before;
         }
-    }
-
-    /// @dev `amount` of `tokenIn` at the V2 pair's spot price, in `tokenOut`; zero without a pair or reserves.
-    function _spotOut(address tokenIn, address tokenOut, uint256 amount) internal view returns (uint256) {
-        address pair = v2Factory.getPair(tokenIn, tokenOut);
-        if (pair == address(0)) return 0;
-        (uint112 r0, uint112 r1,) = IPikaV2Pair(pair).getReserves();
-        (uint256 rIn, uint256 rOut) = IPikaV2Pair(pair).token0() == tokenIn ? (r0, r1) : (r1, r0);
-        if (rIn == 0 || rOut == 0) return 0;
-        return Math.mulDiv(amount, rOut, rIn);
     }
 
     /// @dev `asset.balanceOf(account)` with capped gas and at most one return word read.
