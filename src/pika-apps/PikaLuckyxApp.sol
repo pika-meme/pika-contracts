@@ -59,10 +59,11 @@ interface IPikaVRFCoordinatorV2Plus {
 ///        then the tickets are scanned from a random point. A draw examines each ticket at most once and stops at
 ///        `DRAW_BUDGET`, or when the callback's gas runs low (`DRAW_RESERVE_GAS`), so the callback always finishes
 ///        whatever the tickets are (audit 2026-11-30, H-3): a prize is left out when no eligible holder is left, or
-///        when the budget ran out first, which takes over a hundred tickets whose holders cannot win. With the
-///        2,500,000 callback gas the budget binds before the gas guard and the outcome depends on the word and the
-///        state only; with less, whoever submits the coordinator's fulfilment could warm storage first and let the
-///        guard bind later.
+///        when the budget ran out first, which takes about twenty tickets whose holders cannot win (version 4: the
+///        budget keeps the callback small, because Chainlink holds back the request's maximum fee, its callback gas
+///        at the lane's highest gas price, in the subscription). With the 500,000 callback gas the budget binds
+///        before the gas guard and the outcome depends on the word and the state only; with less, whoever submits
+///        the coordinator's fulfilment could warm storage first and let the guard bind later.
 ///      - `payout` (a keeper for the first `KEEPER_WINDOW` after the word arrived, anyone after that) pays the drawn
 ///        winners: the prize is the pool, less the keeper's gas (`op` plus `transfer` per winner, at most 10%), times
 ///        the launch's payout share; the big prize takes its share of it, the small prizes split the rest equally.
@@ -72,24 +73,23 @@ interface IPikaVRFCoordinatorV2Plus {
 ///        its winners are fixed and anyone may pay them.
 contract PikaLuckyxApp is PikaPrizeAppBase {
     bytes32 public constant KEY = "luckyx";
-    uint16 public constant VERSION = 3;
+    uint16 public constant VERSION = 4;
     /// @notice Random draws per prize before the fallback scan.
     uint256 public constant DRAW_ATTEMPTS = 24;
     /// @notice The work one draw may spend examining tickets, all prizes together: a ticket of an account that won
     ///         already costs `REPEAT_COST` (one storage read), any other `CHECK_COST` (eligibility and balance are
-    ///         read from the launch token: about 16,000 gas from cold storage). So a draw examines at most 116
-    ///         tickets that need the full check, about 1.9 million gas at the worst from cold storage, inside the
-    ///         2,500,000 callback gas the VRF settings should give (the most the coordinators on BSC allow; audit
-    ///         2026-11-30, fix review F-2: measure from cold storage).
-    uint256 public constant DRAW_BUDGET = 350;
+    ///         read from the launch token: about 16,000 gas from cold storage). So a draw examines at most 20
+    ///         tickets that need the full check, well inside the 500,000 callback gas the VRF settings give (audit
+    ///         2026-11-30, fix review F-2: measure from cold storage). Version 3 allowed 116 with 2,500,000 gas, which
+    ///         made Chainlink hold back about 0.84 BNB per request on BSC's 200 gwei lane.
+    uint256 public constant DRAW_BUDGET = 60;
     uint256 internal constant REPEAT_COST = 1;
     uint256 internal constant CHECK_COST = 3;
     /// @notice The least callback gas the VRF settings may give.
-    uint32 public constant MIN_CALLBACK_GAS = 1_000_000;
+    uint32 public constant MIN_CALLBACK_GAS = 500_000;
     /// @dev The draw stops examining tickets once less gas than this is left, so the callback always has what it
-    ///      needs to store the result: with less callback gas than 2,500,000 a draw may examine fewer tickets, but
-    ///      it never runs out.
-    uint256 internal constant DRAW_RESERVE_GAS = 150_000;
+    ///      needs to store the result (one more examination and the final stores): it never runs out.
+    uint256 internal constant DRAW_RESERVE_GAS = 100_000;
     /// @notice A draw without an answer this long after its request can be abandoned by anyone.
     uint256 public constant DRAW_TIMEOUT = 24 hours;
     /// @notice A keeper may ask the coordinator again after this long without an answer.

@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Protocol **12**, contracts **v13.3.0**, exported from `johnyjt/pika` commit `ba098f43`.
+Protocol **12**, contracts **v13.4.0**, exported from `johnyjt/pika` commit `03537647`.
 This repository contains the source and focused tests submitted for OpenFour review, and the BSC mainnet deployment
 (next section). It does not contain production credentials, server code, or operational tooling. The descriptions below
 refer to this source snapshot.
@@ -45,7 +45,7 @@ Core `0xebe7b6C1089D9F72aD07f34E36d898e44E5e27f3`.
 one of the Safes (never the deployer or the keeper) and let the keeper be the deployer, which keeps only the keeper role
 after the deployment; the fork test covers that shape. The mainnet fork tests pass.
 
-**Not deployed: the v13.1.0 additions and their v13.2.0 and v13.3.0 fixes.** The hook's trade feed and the FOMOX / LUCKYX
+**Not deployed: the v13.1.0 additions and their v13.2.0 to v13.4.0 fixes.** The hook's trade feed and the FOMOX / LUCKYX
 templates (see "v13.1.0 changes since v13.0.0" and the two sections after it) are not deployed on mainnet; a BSC testnet
 deployment of the v13.1.0 version exists for trials only. The mainnet hook above is the v13.0.0 hook without the
 feed, the app registry lists only the three default templates, and no live contract has been changed for them.
@@ -127,6 +127,24 @@ configured official position manager and Infinity contracts. The pool uses tick 
   LUCKYX), after the fees are taken, each with a fixed gas stipend (300,000 since v13.2.0, 250,000 in v13.1.0) inside
   `try`; a failing app never fails the swap. Launches without such apps pay nothing extra per swap. See "v13.1.0
   changes since v13.0.0".
+
+## v13.4.0 changes since v13.3.0
+
+Only `PikaLuckyxApp` changed (`VERSION` 4); nothing else, and nothing of v13.1.0 to v13.4.0 is on mainnet.
+
+- **Smaller VRF callback.** On BSC testnet the v13.3.0 draw got no answer: Chainlink fulfils a request only while the
+  subscription holds its maximum fee, by Chainlink's documented formula the lane's highest gas price × (verification gas +
+  callback gas limit) × (1 + premium): about 0.84 BNB on BNB Chain's cheapest (200 gwei) lane with 2,500,000 callback
+  gas. (Observed afterwards on testnet: the same request was answered once the subscription held 0.0515 tBNB, far
+  below that formula's 0.21 tBNB, so the actual requirement is lower than estimated.) Now
+  `DRAW_BUDGET` is 60 (at most 20 full checks), `MIN_CALLBACK_GAS` 500,000 and the gas guard leaves 100,000
+  (`DRAW_RESERVE_GAS`); the VRF settings should give 500,000 (about 0.2 BNB held back on mainnet). Worst measured draw
+  from cold storage: about 380,000 gas, so the budget binds before the guard.
+- **Trade-off.** When most ticket holders no longer hold, fewer prizes are found: with 1,000 tickets, six prizes and
+  twenty words, 84, 40 and 21 of 120 prizes at 80%, 90% and 95% non-holders (v13.3.0: 120, 96, 45). Prizes not found
+  stay in the pool.
+- **Upgrade from version 3:** its `setVrfConfig` refuses less than 1,000,000, so run the template upgrade first and
+  `setVrfConfig(500,000)` after it.
 
 ## v13.3.0 changes since v13.2.0
 
@@ -396,7 +414,7 @@ reservation refunds credit the swap caller's vault delta; treasury and creator f
 - The platform's separate upgrade authority can upgrade shared App proxies, including for existing launches.
   A faulty holder-book upgrade can block transfers; pausing a sink does not bypass holder accounting or stop claims.
 - Guardian powers only tighten: stop creation, revoke a keeper, disable a template or pause its trading entries.
-- The FOMOX / LUCKYX templates (v13.3.0, not on mainnet) give the registry owner only their gas recipient, per-quote
+- The FOMOX / LUCKYX templates (v13.4.0, not on mainnet) give the registry owner only their gas recipient, per-quote
   gas fees, the list of reward tokens and LUCKYX's VRF settings; any reimbursement is capped at 10% of a pool per
   operation. Their keeper is trusted to pick honest minimum outputs when it converts meme fees and when it pays prizes
   in a reward token (a rate too low leaves room for a sandwich), and to settle within its 10-minute window; it cannot
@@ -459,6 +477,14 @@ an audit of OpenFour's closed-source internals. Gas depends on the selected apps
 `test_GasOnRealCore --isolate` for this release rather than gas figures from earlier releases.
 
 ## Validation of this snapshot
+
+On 2026-11-30 (v13.4.0), a fresh clone of this repository with pinned submodules, populated from the `03537647`
+export (`git diff v13.3.0 -- src` touches only `PikaLuckyxApp.sol`), passed the Hardhat dual-compiler build
+(**128 files**; `PikaLuckyxApp` 23,890 bytes), the lite profile (**121 passed**) and the default release profile
+(**129 passed, 3 skipped**). In the main repository the prize templates' suite and audit regressions pass (141
+tests). On BSC testnet LUCKYX was upgraded in place to version 4 (FOMOX to version 2, with the generation-2 feed
+hook); a draw requested under version 3 got its real Chainlink VRF answer and was paid by the keeper after the
+upgrade. A full version 4 draw was not run there yet.
 
 On 2026-11-30 (v13.3.0), a fresh clone of this repository with pinned submodules, populated from the `ba098f43`
 export (`git diff v13.2.0 -- src` touches only `PikaLuckyxApp.sol`), passed:
