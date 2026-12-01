@@ -2,8 +2,10 @@
 pragma solidity 0.8.26;
 
 import { PikaPrizeAppBase } from "./PikaPrizeAppBase.sol";
+import { PikaLuckyxDraw } from "./PikaLuckyxDraw.sol";
 
-/// @notice Chainlink VRF v2.5 request, as the coordinator takes it (`VRFV2PlusClient.RandomWordsRequest`).
+/// @notice Chainlink VRF v2.5 client types (`VRFV2PlusClient`): the extra arguments the wrapper takes, and the
+///         coordinator's request struct (versions 1 to 4 asked the coordinator on a subscription).
 library PikaVRFV2PlusClient {
     /// @dev `bytes4(keccak256("VRF ExtraArgsV1"))`.
     bytes4 internal constant EXTRA_ARGS_V1_TAG = 0x92fd1338;
@@ -26,11 +28,20 @@ library PikaVRFV2PlusClient {
     }
 }
 
-/// @notice The VRF v2.5 coordinator entry the template calls.
-interface IPikaVRFCoordinatorV2Plus {
-    function requestRandomWords(PikaVRFV2PlusClient.RandomWordsRequest calldata req)
+/// @notice The Chainlink VRF v2.5 wrapper (direct funding) the template calls from version 5: each request is paid
+///         in BNB with the request, at the request's gas price, with no subscription to keep funded.
+interface IPikaVRFV2PlusWrapper {
+    function calculateRequestPriceNative(uint32 callbackGasLimit, uint32 numWords) external view returns (uint256);
+    function estimateRequestPriceNative(uint32 callbackGasLimit, uint32 numWords, uint256 requestGasPriceWei)
         external
-        returns (uint256 requestId);
+        view
+        returns (uint256);
+    function requestRandomWordsInNative(
+        uint32 callbackGasLimit,
+        uint16 requestConfirmations,
+        uint32 numWords,
+        bytes calldata extraArgs
+    ) external payable returns (uint256 requestId);
 }
 
 /// @notice LUCKYX (需求 3.11.3): after graduation every valid buy (at least the launch's minimum, in quote) is one
@@ -44,9 +55,12 @@ interface IPikaVRFCoordinatorV2Plus {
 ///        the prize would be below the platform's minimum for the quote (`QuoteFees.minPrize`, about 10 USDT), the
 ///        period runs on: tickets carry over, the clock restarts, and that buy counts (as does `requestDraw`, which then
 ///        only restarts the clock: `DrawSkipped`).
-///      - `requestDraw` (anyone; the keeper normally) asks the coordinator for one random word; the pool pays the VRF
-///        fee and, for a keeper, its gas (at most 10% together). Should the coordinator not answer within
-///        `VRF_RETRY_DELAY`, a keeper may ask again, at the platform's cost.
+///      - `requestDraw` (anyone; the keeper normally) asks Chainlink VRF for one random word through the VRF v2.5
+///        wrapper (direct funding, version 5): the caller sends the request's price in BNB with the call (the
+///        wrapper's `calculateRequestPriceNative`, at the call's gas price; anything above is sent back), so there is
+///        no subscription to keep funded. For a keeper the pool pays back the VRF fee and its gas in quote (at most 10%
+///        together); anyone else pays its own request. Should the answer not come within `VRF_RETRY_DELAY`, a keeper
+///        may ask again (`redraw`), at the platform's cost.
 ///      - `rawFulfillRandomWords` draws the winners in the coordinator's own transaction, the one that makes the word
 ///        known (fix review F-1, 2026-11-30): whether a ticket's holder still holds what its tickets' buys delivered is
 ///        read before anyone can know which wallet the word picks, so funding the drawn wallet afterwards wins
@@ -57,39 +71,43 @@ interface IPikaVRFCoordinatorV2Plus {
 ///        at a pseudo-random index derived from the word; a ticket whose holder already won in the period, is not
 ///        eligible or no longer holds what its tickets' buys delivered is drawn again, up to `DRAW_ATTEMPTS` times,
 ///        then the tickets are scanned from a random point. A draw examines each ticket at most once and stops at
-///        `DRAW_BUDGET`, or when the callback's gas runs low (`DRAW_RESERVE_GAS`), so the callback always finishes
-///        whatever the tickets are (audit 2026-11-30, H-3): a prize is left out when no eligible holder is left, or
-///        when the budget ran out first, which takes about twenty tickets whose holders cannot win (version 4: the
-///        budget keeps the callback small, because Chainlink holds back the request's maximum fee, its callback gas
-///        at the lane's highest gas price, in the subscription). With the 500,000 callback gas the budget binds
-///        before the gas guard and the outcome depends on the word and the state only; with less, whoever submits
-///        the coordinator's fulfilment could warm storage first and let the guard bind later.
-///      - `payout` (a keeper for the first `KEEPER_WINDOW` after the word arrived, anyone after that) pays the drawn
-///        winners: the prize is the pool, less the keeper's gas (`op` plus `transfer` per winner, at most 10%), times
-///        the launch's payout share; the big prize takes its share of it, the small prizes split the rest equally.
-///        Prizes left out stay in the pool, like the payout share's complement. Winners need not hold any more.
-///      - A draw that got no answer within `DRAW_TIMEOUT` of its request can be abandoned by anyone (`abandonDraw`):
-///        the period ends without prizes and the pool waits for the next one. A drawn period cannot be abandoned:
-///        its winners are fixed and anyone may pay them.
+///        `DRAW_BUDGET`, or when the callback's gas runs low (`PikaLuckyxDraw.RESERVE_GAS`), so the callback always
+///        finishes whatever the tickets are (audit 2026-11-30, H-3): a prize is left out when no eligible holder is
+///        left, or when the budget ran out first, which takes 14 tickets whose holders cannot win (version 5; the
+///        budget keeps the callback, examined tickets stored for a redraw included, within its 500,000 gas). With
+///        the 500,000 callback gas the budget binds before the gas guard and the outcome depends on the word and the
+///        state only; with less, whoever submits the coordinator's fulfilment could warm storage first and let the
+///        guard bind later.
+///      - `redraw` (a keeper, version 5): a draw that left prizes out while tickets it has not examined remain may go
+///        on with a new random word, up to `MAX_REDRAWS` times a period. The winners so far stand; the new word's
+///        callback draws the remaining prizes, the same way, from the tickets no earlier word of the period examined
+///        (a ticket found short once stays out). The new word is unknown until its own callback, so funding a wallet
+///        in between is the allowed play of holding, not a way to pick the winner. The pool pays the keeper back
+///        the VRF fee and its gas for each redraw, like a request.
+///      - `payout` (a keeper for the first `KEEPER_WINDOW` after the last word arrived, anyone after that) pays the
+///        drawn winners: the prize is the pool, less the keeper's gas (`op` plus `transfer` per winner, at most 10%),
+///        times the launch's payout share; the big prize takes its share of it, the small prizes split the rest
+///        equally. Prizes left out stay in the pool, like the payout share's complement. Winners need not hold any
+///        more. A redraw without an answer for `VRF_RETRY_DELAY` does not hold the period up: anyone may then pay the
+///        winners drawn so far.
+///      - A first draw that got no answer within `DRAW_TIMEOUT` of its request can be abandoned by anyone
+///        (`abandonDraw`): the period ends without prizes and the pool waits for the next one. A drawn period, or one
+///        waiting for a redraw, cannot be abandoned: its winners are fixed and anyone may pay them.
 contract PikaLuckyxApp is PikaPrizeAppBase {
     bytes32 public constant KEY = "luckyx";
-    uint16 public constant VERSION = 4;
-    /// @notice Random draws per prize before the fallback scan.
-    uint256 public constant DRAW_ATTEMPTS = 24;
-    /// @notice The work one draw may spend examining tickets, all prizes together: a ticket of an account that won
-    ///         already costs `REPEAT_COST` (one storage read), any other `CHECK_COST` (eligibility and balance are
-    ///         read from the launch token: about 16,000 gas from cold storage). So a draw examines at most 20
-    ///         tickets that need the full check, well inside the 500,000 callback gas the VRF settings give (audit
-    ///         2026-11-30, fix review F-2: measure from cold storage). Version 3 allowed 116 with 2,500,000 gas, which
-    ///         made Chainlink hold back about 0.84 BNB per request on BSC's 200 gwei lane.
-    uint256 public constant DRAW_BUDGET = 60;
-    uint256 internal constant REPEAT_COST = 1;
-    uint256 internal constant CHECK_COST = 3;
-    /// @notice The least callback gas the VRF settings may give.
-    uint32 public constant MIN_CALLBACK_GAS = 500_000;
-    /// @dev The draw stops examining tickets once less gas than this is left, so the callback always has what it
-    ///      needs to store the result (one more examination and the final stores): it never runs out.
-    uint256 internal constant DRAW_RESERVE_GAS = 100_000;
+    uint16 public constant VERSION = 5;
+    /// @notice Random draws per prize before the fallback scan, the work one word may spend examining tickets (14
+    ///         full checks: `PikaLuckyxDraw`) and the new words a period's draw may ask for after its first.
+    uint256 public constant DRAW_ATTEMPTS = PikaLuckyxDraw.ATTEMPTS;
+    uint256 public constant DRAW_BUDGET = PikaLuckyxDraw.BUDGET;
+    uint256 public constant MAX_REDRAWS = PikaLuckyxDraw.MAX_REDRAWS;
+    /// @notice The least callback gas the VRF settings may give, and the most (the BSC coordinators' 2,500,000 less
+    ///         the wrapper's overheads).
+    uint32 internal constant MIN_CALLBACK_GAS = 500_000;
+    uint32 internal constant MAX_CALLBACK_GAS = 2_400_000;
+    /// @dev `PikaVRFV2PlusClient.argsToBytes(ExtraArgsV1(true))`: pay the wrapper in BNB.
+    bytes internal constant NATIVE_PAYMENT =
+        hex"92fd13380000000000000000000000000000000000000000000000000000000000000001";
     /// @notice A draw without an answer this long after its request can be abandoned by anyone.
     uint256 public constant DRAW_TIMEOUT = 24 hours;
     /// @notice A keeper may ask the coordinator again after this long without an answer.
@@ -138,18 +156,10 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         uint64 drawnAt;
     }
 
-    /// @dev Per launch and account, reused across periods: its tickets in `period` and the launch tokens its
-    ///      tickets' buys delivered in `period` (what it must still hold when the word arrives to win).
-    ///      `unusedSoldPeriod` was the last period it sold in (versions 1 and 2); kept for the storage layout.
-    struct Holder {
-        uint32 period;
-        uint16 tickets;
-        uint32 unusedSoldPeriod;
-        uint128 bought;
-    }
-
-    /// @notice Chainlink VRF v2.5 settings (the registry's owner): the subscription is the platform's and this
-    ///         template is its consumer.
+    /// @notice Chainlink VRF v2.5 settings (the registry's owner). From version 5 `coordinator` is the VRF v2.5
+    ///         wrapper (direct funding: each request paid in BNB with it) and the wrapper's own key hash and
+    ///         subscription serve, so `keyHash` and `subId` are kept for the layout only; `nativePayment` must be true.
+    ///         Versions 1 to 4 asked the coordinator itself on the platform's subscription.
     struct VrfConfig {
         address coordinator;
         uint16 requestConfirmations;
@@ -163,18 +173,25 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
     mapping(address token => Config) private configs;
     mapping(address token => Period) private periods;
     mapping(address token => mapping(uint256 index => address)) private tickets;
-    mapping(address token => mapping(address account => Holder)) private holders;
+    mapping(address token => mapping(address account => PikaLuckyxDraw.Holder)) private holders;
     /// @notice The launch's pending (or last) VRF request and the word it returned.
     mapping(address token => uint256) public requestOf;
     mapping(address token => uint256) public wordOf;
-    mapping(uint256 requestId => address token) public requestToken;
+    mapping(uint256 requestId => address token) private requestToken;
     /// @dev The tickets the launch's last draw picked, the big prize first: the count in bits 0–7, ticket `i`'s index
     ///      in bits `8 + 16 i` (at most 6 prizes, at most 1,000 tickets).
     mapping(address token => uint256) private picks;
+    /// @dev The draw of the launch's period across its words (version 5; `PikaLuckyxDraw.Progress`).
+    mapping(address token => PikaLuckyxDraw.Progress) private progress;
+    /// @dev The tickets a period's draw examined, one bit each (256 a slot), kept with `progress`.
+    mapping(address token => mapping(uint32 period => mapping(uint256 slot => uint256))) private examinedBits;
 
     error NotCoordinator();
     error VrfNotConfigured();
     error WrongStatus();
+    /// @notice The call sent less BNB than the VRF request costs at its gas price (`price`).
+    error VrfFeeShort(uint256 price);
+    error RefundFailed();
 
     event VrfConfigSet(
         address indexed coordinator,
@@ -218,10 +235,13 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         return VERSION;
     }
 
-    /// @notice The coordinator, key hash and subscription the draws use. The registry's owner only.
+    /// @notice The VRF v2.5 wrapper, confirmations and callback gas the draws use. The registry's owner only.
     function setVrfConfig(VrfConfig calldata v) external {
         _requireOwner();
-        if (v.coordinator.code.length == 0 || v.callbackGasLimit < MIN_CALLBACK_GAS) revert InvalidParams();
+        if (
+            v.coordinator.code.length == 0 || v.callbackGasLimit < MIN_CALLBACK_GAS
+                || v.callbackGasLimit > MAX_CALLBACK_GAS || !v.nativePayment
+        ) revert InvalidParams();
         vrf = v;
         emit VrfConfigSet(
             v.coordinator, v.keyHash, v.subId, v.requestConfirmations, v.callbackGasLimit, v.nativePayment
@@ -282,7 +302,7 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         uint256 index = p.tickets++;
         periods[token] = p;
         tickets[token][index] = trader;
-        Holder memory h = holders[token][trader];
+        PikaLuckyxDraw.Holder memory h = holders[token][trader];
         if (h.period != p.id) (h.period, h.tickets, h.bought) = (p.id, 0, 0);
         ++h.tickets;
         // A launch's whole supply fits many times over.
@@ -309,8 +329,10 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
     // ---------------------------------------------------------------------------------------------------------
 
     /// @notice Ask for the period's random word once it has N tickets or its maximum duration has passed. On the time
-    ///         fallback with a prize below the minimum it only restarts the period's clock. Anyone may call it.
-    function requestDraw(address token) external nonReentrant returns (uint256 requestId) {
+    ///         fallback with a prize below the minimum it only restarts the period's clock. Anyone may call it, sending
+    ///         at least the wrapper's price at the call's gas price in BNB (the rest comes back); the pool pays a
+    ///         keeper back.
+    function requestDraw(address token) external payable nonReentrant returns (uint256 requestId) {
         _requireRegistered(token);
         Period memory p = periods[token];
         if (p.status != ACTIVE) revert WrongStatus();
@@ -323,56 +345,82 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
             if (below) {
                 periods[token].start = uint64(block.timestamp);
                 emit DrawSkipped(token, p.id, prize, minPrize);
+                _refund(0);
                 return 0;
             }
         }
-        address quote = launches[token].quote;
-        QuoteFees memory f = quoteFees[quote];
-        uint256 pl = pool[token];
-        uint256 gas = _gasFee(uint256(f.vrf) + (_isKeeper(msg.sender) ? f.op : 0), pl);
-        pool[token] = pl - gas;
-        requestId = _request(token);
+        return _ask(token, p, _requestGas(token), byTime);
+    }
+
+    /// @notice Ask for another word, keeper-only, with BNB sent as for `requestDraw`:
+    ///         - a retry, when the last request has had no answer for `VRF_RETRY_DELAY` (a first word or a redraw):
+    ///           its answer is ignored from then on; at the platform's cost;
+    ///         - a redraw, when the drawn word left prizes out (`canRedraw`): the new word draws them from the tickets
+    ///           no earlier word of the period examined, at most `MAX_REDRAWS` times a period; the pool pays the
+    ///           keeper back.
+    function redraw(address token) external payable nonReentrant returns (uint256 requestId) {
+        _requireKeeperCaller();
+        Period memory p = periods[token];
+        bool byTime = p.tickets < configs[token].tickets;
+        if (p.status == DRAWING && block.timestamp >= p.requestedAt + VRF_RETRY_DELAY) {
+            delete requestToken[requestOf[token]];
+            return _ask(token, p, 0, byTime);
+        }
+        if (!_canRedraw(token, p)) revert WrongStatus();
+        ++progress[token].redraws;
+        return _ask(token, p, _requestGas(token), byTime);
+    }
+
+    /// @dev One request for the period (a first word, a retry or a redraw): the word asked for, the period waiting
+    ///      for it, the pool's payback (`gas`, already taken from the pool) sent, the caller's spare BNB returned.
+    function _ask(address token, Period memory p, uint256 gas, bool byTime) private returns (uint256 requestId) {
+        uint256 price;
+        (requestId, price) = _request(token);
         p.status = DRAWING;
         p.requestedAt = uint64(block.timestamp);
         periods[token] = p;
         emit DrawRequested(token, p.id, requestId, p.tickets, byTime, gas);
-        _reimburse(token, quote, OP_REQUEST, gas);
+        _reimburse(token, launches[token].quote, OP_REQUEST, gas);
+        _refund(price);
     }
 
-    /// @notice Ask again when the coordinator has not answered for `VRF_RETRY_DELAY`; the earlier request's answer is
-    ///         ignored from then on. Keeper-only, at the platform's cost.
-    function retryDraw(address token) external nonReentrant returns (uint256 requestId) {
-        _requireKeeperCaller();
-        Period memory p = periods[token];
-        if (p.status != DRAWING || block.timestamp < p.requestedAt + VRF_RETRY_DELAY) revert WrongStatus();
-        delete requestToken[requestOf[token]];
-        requestId = _request(token);
-        periods[token].requestedAt = uint64(block.timestamp);
-        emit DrawRequested(token, p.id, requestId, p.tickets, p.tickets < configs[token].tickets, 0);
+    /// @dev What the pool pays back for a request: the VRF fee and the operation's gas to a keeper (at most
+    ///      `MAX_GAS_SHARE_BPS`), nothing to anyone else (who pays its own request). Taken from the pool here.
+    function _requestGas(address token) private returns (uint256 gas) {
+        if (!_isKeeper(msg.sender)) return 0;
+        QuoteFees memory f = quoteFees[launches[token].quote];
+        uint256 pl = pool[token];
+        gas = _gasFee(uint256(f.vrf) + f.op, pl);
+        pool[token] = pl - gas;
     }
 
-    function _request(address token) private returns (uint256 requestId) {
+    /// @dev One random word from the wrapper, paid from the call's BNB at its gas price; returns what it cost.
+    function _request(address token) private returns (uint256 requestId, uint256 price) {
         VrfConfig memory v = vrf;
-        // A proxy upgraded from version 1 or 2 keeps its old, small callback gas until `setVrfConfig` runs again.
+        // A proxy upgraded from version 4 or earlier keeps its coordinator until `setVrfConfig` names the wrapper; the
+        // coordinator prices nothing, so the request fails until then.
         if (v.coordinator == address(0) || v.callbackGasLimit < MIN_CALLBACK_GAS) revert VrfNotConfigured();
-        requestId = IPikaVRFCoordinatorV2Plus(v.coordinator)
-            .requestRandomWords(
-                PikaVRFV2PlusClient.RandomWordsRequest({
-                keyHash: v.keyHash,
-                subId: v.subId,
-                requestConfirmations: v.requestConfirmations,
-                callbackGasLimit: v.callbackGasLimit,
-                numWords: 1,
-                extraArgs: PikaVRFV2PlusClient.argsToBytes(PikaVRFV2PlusClient.ExtraArgsV1(v.nativePayment))
-            })
-            );
+        IPikaVRFV2PlusWrapper w = IPikaVRFV2PlusWrapper(v.coordinator);
+        price = w.calculateRequestPriceNative(v.callbackGasLimit, 1);
+        if (msg.value < price) revert VrfFeeShort(price);
+        requestId = w.requestRandomWordsInNative{ value: price }(
+            v.callbackGasLimit, v.requestConfirmations, 1, NATIVE_PAYMENT
+        );
         requestToken[requestId] = token;
         requestOf[token] = requestId;
     }
 
-    /// @notice The coordinator's answer (VRF v2.5 consumer entry): stores the word and draws the winners from it, in
-    ///         the transaction that makes the word known; `payout` pays them. An answer to an unknown or superseded
-    ///         request is ignored.
+    /// @dev Sends the caller back the BNB it sent beyond `spent`.
+    function _refund(uint256 spent) private {
+        uint256 back = msg.value - spent;
+        if (back == 0) return;
+        (bool ok,) = payable(msg.sender).call{ value: back }("");
+        if (!ok) revert RefundFailed();
+    }
+
+    /// @notice The VRF answer (VRF v2.5 consumer entry; from the wrapper since version 5): stores the word and draws
+    ///         the winners from it, in the transaction that makes the word known; `payout` pays them. A redraw's word
+    ///         draws the prizes still left out. An answer to an unknown or superseded request is ignored.
     function rawFulfillRandomWords(uint256 requestId, uint256[] calldata randomWords) external {
         if (msg.sender != vrf.coordinator) revert NotCoordinator();
         address token = requestToken[requestId];
@@ -382,7 +430,15 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         if (p.status != DRAWING || requestOf[token] != requestId) return;
         uint256 word = randomWords[0];
         wordOf[token] = word;
-        picks[token] = _draw(token, p, configs[token], word);
+        picks[token] = PikaLuckyxDraw.draw(
+            tickets[token],
+            holders[token],
+            examinedBits[token][p.id],
+            progress[token],
+            PikaLuckyxDraw.Args(
+                token, creatorOf[token], p.id, p.tickets, 1 + uint256(configs[token].smallPrizes), word, picks[token]
+            )
+        );
         p.status = DRAWN;
         p.drawnAt = uint64(block.timestamp);
         periods[token] = p;
@@ -390,16 +446,23 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
     }
 
     /// @notice Pay the winners the draw picked; the period ends. A keeper for the first `KEEPER_WINDOW` after the
-    ///         word arrived (reimbursed from the pool), anyone after that.
+    ///         last word arrived (reimbursed from the pool), anyone after that. While a redraw waits for its word, only
+    ///         once it has waited `VRF_RETRY_DELAY` (anyone): the winners drawn so far are paid and its answer, should
+    ///         it come, is ignored.
     /// @param minRewardRate For a keeper paying in the launch's reward token: the least reward-token units it accepts
     ///        per `RATE_UNIT` units of quote. Zero, or any other caller, pays in quote.
     function payout(address token, uint256 minRewardRate) external nonReentrant {
         _requireRegistered(token);
         Period memory p = periods[token];
-        if (p.status != DRAWN) revert WrongStatus();
-        _requireTurn(p.drawnAt);
+        if (p.status == DRAWN) {
+            _requireTurn(p.drawnAt);
+        } else if (!_redrawing(token, p) || block.timestamp < p.requestedAt + VRF_RETRY_DELAY) {
+            revert WrongStatus();
+        } else {
+            delete requestToken[requestOf[token]];
+        }
         Config memory c = configs[token];
-        (address[] memory winners, uint256[] memory indexes) = drawnOf(token);
+        (address[] memory winners, uint256[] memory indexes) = _picked(token);
         (uint256[] memory amounts, uint256 gas, uint256 unawarded, uint256 left) = _prizes(token, c, winners.length);
         periods[token] = Period(p.id, IDLE, p.start, 0, p.requestedAt, p.drawnAt);
         emit Drawn(token, p.id, winners, indexes, amounts, unawarded, gas, left);
@@ -411,12 +474,15 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         _payPrizes(token, winners, amounts, kinds, p.id, minRewardRate);
     }
 
-    /// @notice End a period whose draw got no answer within `DRAW_TIMEOUT` of its request: no prizes, the tickets
-    ///         lapse, the pool stays for the next period. Anyone may call it. A late answer to the abandoned request
-    ///         is ignored. A drawn period is not abandoned: its winners are fixed and anyone may pay them.
+    /// @notice End a period whose first draw got no answer within `DRAW_TIMEOUT` of its request: no prizes, the
+    ///         tickets lapse, the pool stays for the next period. Anyone may call it. A late answer to the abandoned
+    ///         request is ignored. A drawn period is not abandoned, nor one waiting for a redraw: their winners are
+    ///         fixed and anyone may pay them.
     function abandonDraw(address token) external nonReentrant {
         Period memory p = periods[token];
-        if (p.status != DRAWING || block.timestamp < p.requestedAt + DRAW_TIMEOUT) revert WrongStatus();
+        if (p.status != DRAWING || _redrawing(token, p) || block.timestamp < p.requestedAt + DRAW_TIMEOUT) {
+            revert WrongStatus();
+        }
         delete requestToken[requestOf[token]];
         periods[token] = Period(p.id, IDLE, p.start, 0, p.requestedAt, p.drawnAt);
         emit DrawAbandoned(token, p.id, p.status);
@@ -447,109 +513,35 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         pool[token] = left;
     }
 
-    /// @dev The period's winning tickets in prize order (the big prize first), packed as `picks` keeps them.
-    ///      Deterministic in the word: prize `i`, attempt `a` takes the ticket at `keccak256(word, i, a) % tickets`;
-    ///      after `DRAW_ATTEMPTS` the tickets are scanned once round from `keccak256(word, tickets) % tickets`. Every
-    ///      ticket is examined at most once (a bit per ticket) and each examination is charged to `DRAW_BUDGET`: the
-    ///      work is bounded by the budget and the ticket count, never by how many holders are ineligible. Runs in
-    ///      the VRF callback, whose gas the request fixes (see the contract notes on the gas guard).
-    function _draw(address token, Period memory p, Config memory c, uint256 word)
-        private
-        view
-        returns (uint256 packed)
-    {
-        uint256 prizes = 1 + uint256(c.smallPrizes);
-        Draw memory d = Draw(
-            token,
-            p.id,
-            word,
-            p.tickets,
-            new address[](prizes),
-            new uint256[](prizes),
-            0,
-            new uint256[]((uint256(p.tickets) + 255) / 256),
-            DRAW_BUDGET,
-            p.tickets == 0 ? 0 : uint256(keccak256(abi.encode(word, p.tickets))) % p.tickets,
-            0
-        );
-        for (uint256 i; i < prizes; ++i) {
-            // No winner means every ticket was examined or the budget ran out: nothing left for later prizes.
-            if (!_pick(d, i)) break;
-        }
-        packed = d.k;
-        for (uint256 i; i < d.k; ++i) {
-            packed |= d.indexes[i] << (8 + 16 * i);
-        }
-    }
-
     /// @notice The winners the launch's draw picked and their ticket indexes, the big prize first, while it waits
-    ///         for `payout` (empty otherwise).
+    ///         for `payout` or a redraw (empty otherwise).
     function drawnOf(address token) public view returns (address[] memory winners, uint256[] memory indexes) {
-        uint256 packed = periods[token].status == DRAWN ? picks[token] : 0;
-        uint256 k = packed & 0xff;
-        winners = new address[](k);
-        indexes = new uint256[](k);
-        for (uint256 i; i < k; ++i) {
-            indexes[i] = (packed >> (8 + 16 * i)) & 0xffff;
-            winners[i] = tickets[token][indexes[i]];
-        }
+        Period memory p = periods[token];
+        if (p.status == DRAWN || _redrawing(token, p)) return _picked(token);
+        return (new address[](0), new uint256[](0));
     }
 
-    /// @dev A draw in progress: the winners so far, the tickets already examined (one bit each) and the tickets it
-    ///      may still examine.
-    struct Draw {
-        address token;
-        uint32 period;
-        uint256 word;
-        uint256 n;
-        address[] winners;
-        uint256[] indexes;
-        uint256 k;
-        uint256[] seen;
-        uint256 budget;
-        /// @dev Where the fallback scan starts, and how many tickets it has passed (all prizes share one scan).
-        uint256 scanFrom;
-        uint256 scanned;
+    function _picked(address token) private view returns (address[] memory winners, uint256[] memory indexes) {
+        return PikaLuckyxDraw.picked(tickets[token], picks[token]);
     }
 
-    /// @dev Prize `i`: up to `DRAW_ATTEMPTS` random tickets, then the scan, which goes on from where an earlier
-    ///      prize's scan stopped (what it passed has been examined), while the budget lasts. Returns whether a
-    ///      winner was found (and records it).
-    function _pick(Draw memory d, uint256 i) private view returns (bool) {
-        if (d.n == 0) return false;
-        for (uint256 a; a < DRAW_ATTEMPTS && d.budget != 0; ++a) {
-            if (_examine(d, uint256(keccak256(abi.encode(d.word, i, a))) % d.n)) return true;
-        }
-        while (d.scanned < d.n && d.budget != 0) {
-            if (_examine(d, (d.scanFrom + d.scanned++) % d.n)) return true;
-        }
-        return false;
+    /// @dev Whether the period waits for a redraw's word (its first word is in, with its picks).
+    function _redrawing(address token, Period memory p) private view returns (bool) {
+        PikaLuckyxDraw.Progress memory g = progress[token];
+        return p.status == DRAWING && g.period == p.id && g.redraws != 0;
     }
 
-    /// @dev Examines the ticket at `idx` unless it was examined before or the budget is spent: its holder wins when
-    ///      it has not won in this draw, is eligible and still holds what its tickets' buys delivered. A ticket of a
-    ///      winner costs little (`REPEAT_COST`); the rest read the launch token (`CHECK_COST`). Running low on gas
-    ///      ends the draw like a spent budget.
-    function _examine(Draw memory d, uint256 idx) private view returns (bool) {
-        // forge-lint: disable-next-line(incorrect-shift)
-        uint256 bit = 1 << (idx & 255);
-        if (d.budget == 0 || d.seen[idx >> 8] & bit != 0) return false;
-        if (gasleft() < DRAW_RESERVE_GAS) {
-            d.budget = 0;
-            return false;
-        }
-        d.seen[idx >> 8] |= bit;
-        address cand = tickets[d.token][idx];
-        bool won;
-        for (uint256 j; j < d.k && !won; ++j) {
-            won = d.winners[j] == cand;
-        }
-        uint256 cost = won ? REPEAT_COST : CHECK_COST;
-        d.budget = d.budget > cost ? d.budget - cost : 0;
-        if (won || !_eligible(d.token, cand) || !_holds(d.token, cand, holders[d.token][cand].bought)) return false;
-        d.winners[d.k] = cand;
-        d.indexes[d.k++] = idx;
-        return true;
+    /// @dev Whether a drawn period may ask for another word: prizes left out, tickets no word examined, redraws left.
+    function _canRedraw(address token, Period memory p) private view returns (bool) {
+        PikaLuckyxDraw.Progress memory g = progress[token];
+        return p.status == DRAWN && g.period == p.id && g.redraws < MAX_REDRAWS && g.examined < p.tickets
+            && picks[token] & 0xff < 1 + uint256(configs[token].smallPrizes);
+    }
+
+    /// @notice Whether a keeper may `redraw` the launch's period now: drawn, prizes left out, tickets no word of the
+    ///         period examined, redraws left.
+    function canRedraw(address token) external view returns (bool) {
+        return _canRedraw(token, periods[token]);
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -576,12 +568,6 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         uint256 requestId;
         uint256 startThreshold;
         uint256 minBuy;
-    }
-
-    function config(address token) external view returns (Config memory c, address quote, address rewardToken) {
-        c = configs[token];
-        Launch memory l = launches[token];
-        return (c, l.quote, l.rewardToken);
     }
 
     function state(address token) external view returns (State memory s) {
@@ -611,12 +597,8 @@ contract PikaLuckyxApp is PikaPrizeAppBase {
         returns (uint256 count, uint256 bought, bool holds)
     {
         uint32 id = periods[token].id;
-        Holder memory h = holders[token][account];
+        PikaLuckyxDraw.Holder memory h = holders[token][account];
         if (h.period == id && id != 0) (count, bought) = (h.tickets, h.bought);
         holds = _holds(token, account, bought);
-    }
-
-    function ticketAt(address token, uint256 index) external view returns (address) {
-        return tickets[token][index];
     }
 }

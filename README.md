@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Protocol **12**, contracts **v13.4.0**, exported from `johnyjt/pika` commit `03537647`.
+Protocol **12**, contracts **v13.5.0**, exported from `johnyjt/pika` commit `32e02a60`.
 This repository contains the source and focused tests submitted for OpenFour review, and the BSC mainnet deployment
 (next section). It does not contain production credentials, server code, or operational tooling. The descriptions below
 refer to this source snapshot.
@@ -45,7 +45,7 @@ Core `0xebe7b6C1089D9F72aD07f34E36d898e44E5e27f3`.
 one of the Safes (never the deployer or the keeper) and let the keeper be the deployer, which keeps only the keeper role
 after the deployment; the fork test covers that shape. The mainnet fork tests pass.
 
-**Not deployed: the v13.1.0 additions and their v13.2.0 to v13.4.0 fixes.** The hook's trade feed and the FOMOX / LUCKYX
+**Not deployed: the v13.1.0 additions and their v13.2.0 to v13.5.0 fixes.** The hook's trade feed and the FOMOX / LUCKYX
 templates (see "v13.1.0 changes since v13.0.0" and the two sections after it) are not deployed on mainnet; a BSC testnet
 deployment of the v13.1.0 version exists for trials only. The mainnet hook above is the v13.0.0 hook without the
 feed, the app registry lists only the three default templates, and no live contract has been changed for them.
@@ -127,6 +127,37 @@ configured official position manager and Infinity contracts. The pool uses tick 
   LUCKYX), after the fees are taken, each with a fixed gas stipend (300,000 since v13.2.0, 250,000 in v13.1.0) inside
   `try`; a failing app never fails the swap. Launches without such apps pay nothing extra per swap. See "v13.1.0
   changes since v13.0.0".
+
+## v13.5.0 changes since v13.4.0
+
+Only LUCKYX changed (`PikaLuckyxApp` `VERSION` 5 and the new linked library `PikaLuckyxDraw`); nothing else, and nothing
+of v13.1.0 to v13.5.0 is on mainnet.
+
+- **VRF paid per request.** Requests go through Chainlink's VRF v2.5 wrapper (direct funding, `0x4715…Ac94` on BSC and
+  BSC testnet) instead of a subscription: `requestDraw` and `redraw` are `payable`, forward the wrapper's
+  `calculateRequestPriceNative` (at the transaction's gas price) to `requestRandomWordsInNative` and refund the rest to
+  the caller in the same call; the template keeps no BNB. `vrf.coordinator` now names the wrapper (`keyHash` and
+  `subId` are kept for the layout only, `nativePayment` must be true, callback gas 500,000 to 2,400,000). A keeper's
+  request is reimbursed from the pool as before (`vrf` + `op`, at most 10%); anyone else pays its own and gets nothing
+  from the pool.
+- **Keeper redraw.** When a word's callback leaves prizes undrawn while some tickets of the period have not been
+  examined, a keeper may `redraw` (at most `MAX_REDRAWS` = 3 times a period): a new word, unknown until its own
+  callback, draws the remaining prizes from tickets no earlier word of the period examined (a bitmap `examinedBits`
+  and `progress`, appended to storage). Earlier winners stand. `retryDraw` was merged into `redraw` (a request with no
+  answer for an hour is asked again). A stalled redraw does not hold the period: after an hour anyone may `payout`
+  the winners drawn so far; `abandonDraw` only voids a first word.
+- **Library and size.** The draw moved into the public library `PikaLuckyxDraw` (delegatecall from the callback, on
+  the template's storage) to stay under EIP-170; `config()` and `ticketAt()` were removed and `canRedraw(token)` added.
+  Release bytecode: `PikaLuckyxApp` 24,432 bytes, `PikaLuckyxDraw` about 3,100 bytes.
+- **Gas.** Budget 42 (14 full checks per word), gas guard 180,000. Worst measured first word from cold storage with every
+  slot fresh and some winners (release bytecode): 463,777 gas, budget-bound (a budget of 45 is still budget-bound at
+  481,790); a cold redraw over 1,000 tickets: about 305,000.
+- **Independent review (2026-12-01).** One medium finding fixed before this export: a redraw's word that examined every
+  remaining ticket left the earlier progress, so another redraw could examine tickets already found short. Every
+  redraw's word now records its progress. Accepted: a keeper may retry an unanswered request after an hour (it is
+  trusted not to use a late answer it sees in the mempool), and up to five reimbursements a period (each at most 10%).
+- **Upgrade from version 4:** no period may be drawing or drawn; upgrade, then `setVrfConfig` with the wrapper (both
+  batches before draws work again).
 
 ## v13.4.0 changes since v13.3.0
 
@@ -414,7 +445,7 @@ reservation refunds credit the swap caller's vault delta; treasury and creator f
 - The platform's separate upgrade authority can upgrade shared App proxies, including for existing launches.
   A faulty holder-book upgrade can block transfers; pausing a sink does not bypass holder accounting or stop claims.
 - Guardian powers only tighten: stop creation, revoke a keeper, disable a template or pause its trading entries.
-- The FOMOX / LUCKYX templates (v13.4.0, not on mainnet) give the registry owner only their gas recipient, per-quote
+- The FOMOX / LUCKYX templates (v13.5.0, not on mainnet) give the registry owner only their gas recipient, per-quote
   gas fees, the list of reward tokens and LUCKYX's VRF settings; any reimbursement is capped at 10% of a pool per
   operation. Their keeper is trusted to pick honest minimum outputs when it converts meme fees and when it pays prizes
   in a reward token (a rate too low leaves room for a sandwich), and to settle within its 10-minute window; it cannot
@@ -478,7 +509,14 @@ an audit of OpenFour's closed-source internals. Gas depends on the selected apps
 
 ## Validation of this snapshot
 
-On 2026-11-30 (v13.4.0), a fresh clone of this repository with pinned submodules, populated from the `03537647`
+On 2026-12-01 (v13.5.0), a fresh clone of this repository with pinned submodules, populated from the `32e02a60`
+export (`git diff v13.4.0 -- src` touches only `PikaLuckyxApp.sol` and the new `PikaLuckyxDraw.sol`), passed the Hardhat
+dual-compiler build (**129 files**; `PikaLuckyxApp` 24,432 bytes, `PikaLuckyxDraw` 3,121 bytes), the lite profile
+(**121 passed**) and the default release profile (**129 passed, 3 skipped**). In the main repository the prize
+templates' suites and audit regressions pass (lite), and the LUCKYX version 5 tests and gas measurements pass under the
+release (via-IR) profile.
+
+Earlier: on 2026-11-30 (v13.4.0), a fresh clone of this repository with pinned submodules, populated from the `03537647`
 export (`git diff v13.3.0 -- src` touches only `PikaLuckyxApp.sol`), passed the Hardhat dual-compiler build
 (**128 files**; `PikaLuckyxApp` 23,890 bytes), the lite profile (**121 passed**) and the default release profile
 (**129 passed, 3 skipped**). In the main repository the prize templates' suite and audit regressions pass (141
