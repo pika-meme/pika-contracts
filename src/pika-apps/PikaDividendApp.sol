@@ -3,8 +3,20 @@ pragma solidity 0.8.26;
 
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 import { SafeCast } from "@openzeppelin/contracts/utils/math/SafeCast.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import { IERC20Metadata } from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import { ICLPoolManager } from "infinity-core/src/pool-cl/interfaces/ICLPoolManager.sol";
+import { PoolKey } from "infinity-core/src/types/PoolKey.sol";
 import { PikaAppBase } from "./PikaAppBase.sol";
-import { IPikaHolderBook, IPikaAppToken, IPikaAppFactory, IPikaAppRegistry } from "./interfaces/IPikaApps.sol";
+import {
+    IPikaHolderBook,
+    IPikaAppToken,
+    IPikaAppFactory,
+    IPikaAppRegistry,
+    IPikaSwapRouter
+} from "./interfaces/IPikaApps.sol";
+import { IPikaLaunchToken } from "../pika-market/interfaces/IPikaMarket.sol";
 
 /// @notice "持有者分红": the dividend sink. Project fees are shared among the launch's plain holders by balance and
 ///         time held, in the launch token (buy fees) and its quote asset (sell fees); holders claim themselves, anyone
@@ -37,9 +49,23 @@ import { IPikaHolderBook, IPikaAppToken, IPikaAppFactory, IPikaAppRegistry } fro
 ///      account ever reaches must not lock fees here for good, audit 2026-11-08b M-1). Rounding stays unreleased and
 ///      goes out later. A holder's owed amount is settled whenever its shares change and when it claims. Releasing
 ///      is constant work and runs inside transfers.
+///
+///      分红代币 (version 16, ui-design R28-20 / R28-21, user decision 2026-12-02): a launch registered with the
+///      two-word parameters pays its dividends in one asset, chosen at creation: its quote asset (报价币) or the launch
+///      token (本币). Fees arriving in the other asset are not booked; they wait in `unconverted` until a keeper swaps
+///      them on the launch's own pool through its router (`convert`, with a minimum output, like the burn sink's
+///      buyback), and what the swap gives is booked like any fee and released over the window. Should no conversion
+///      happen for `CONVERT_FALLBACK_DELAY` while something waits (the keeper down, the pool too thin, the template
+///      paused), anyone may book the waiting amount in its own asset (`bookUnconverted`), so the holders still get
+///      it, rarely in the other asset; the event is the existing `UnclaimedReclaimed` with this contract as the
+///      account, and a conversion reports the sinks' existing `Dispatched`, so the indexer's event list does not
+///      change. Launches registered with the one-word parameters (every launch before this version) keep paying
+///      both assets, and nothing here lets a launch switch. Claims, the views and the events keep their shapes.
 contract PikaDividendApp is PikaAppBase, IPikaHolderBook {
+    using SafeERC20 for IERC20;
+
     bytes32 public constant KEY = "dividend";
-    uint16 public constant VERSION = 15;
+    uint16 public constant VERSION = 16;
     /// @notice The highest minimum holding a launch may set, as a share of its supply: 10%. The spread of ordinary
     ///         holdings puts a threshold near the supply out of everyone's reach, and fees sent to a book nobody can
     ///         join are stuck (audit 2026-10-31 M-3). Applies to launches created after this version; earlier
@@ -58,6 +84,15 @@ contract PikaDividendApp is PikaAppBase, IPikaHolderBook {
     ///         (audit 2026-11-08b, M-1). Long enough that a launch whose holders all leave and come back within a
     ///         month keeps its pile.
     uint256 public constant STRANDED_DELAY = 30 days;
+    /// @notice How long fees may wait for a conversion before anyone may book them in their own asset.
+    uint256 public constant CONVERT_FALLBACK_DELAY = 7 days;
+    /// @notice A conversion moves at least one unit of its input asset divided by this (the sinks' floor).
+    uint256 public constant MIN_CONVERT_DIVISOR = 100;
+    /// @notice The assets a launch pays dividends in (`payoutOf`): both (every launch before version 16), its quote
+    ///         asset only, or the launch token only.
+    uint8 public constant PAYOUT_BOTH = 0;
+    uint8 public constant PAYOUT_QUOTE = 1;
+    uint8 public constant PAYOUT_TOKEN = 2;
     uint256 private constant SCALE = 2 ** 128;
     address private constant BURN = 0x000000000000000000000000000000000000dEaD;
 
@@ -105,8 +140,20 @@ contract PikaDividendApp is PikaAppBase, IPikaHolderBook {
     ///         shares went to zero; zero while someone holds shares. Appended in version 15. A launch registered
     ///         before that version reads zero until `redirectStranded` starts its clock.
     mapping(address token => uint64) public sharesZeroSince;
+    /// @notice The assets the launch pays dividends in: `PAYOUT_BOTH`, `PAYOUT_QUOTE` or `PAYOUT_TOKEN`, fixed at
+    ///         registration. Appended in version 16.
+    mapping(address token => uint8) public payoutOf;
+    /// @notice Fees received in the asset the launch does not pay in, waiting for a conversion (version 16).
+    mapping(address token => mapping(address asset => uint256)) public unconverted;
+    /// @notice Since when `unconverted` has waited without a conversion: the first amount after the last conversion,
+    ///         or the last conversion that left something; zero while nothing waits (version 16).
+    mapping(address token => mapping(address asset => uint64)) public unconvertedSince;
 
     error TooManyHolders();
+    error NotKeeper();
+    error BelowThreshold();
+    error MissingMinimumOutput();
+    error SwapPreview(uint256 output, uint160 sqrtPriceAfterX96);
 
     /// @dev `amount` is in the launch token, `quoteAmount` in its quote asset.
     event DividendClaimed(address indexed token, address indexed holder, uint256 amount, uint256 quoteAmount);
@@ -123,6 +170,9 @@ contract PikaDividendApp is PikaAppBase, IPikaHolderBook {
     /// @notice The launch's unreleased fees went to its creator fee wallet `to` after `STRANDED_DELAY` without any
     ///         shares (`amount` in the launch token, `quoteAmount` in its quote asset).
     event StrandedFeesRedirected(address indexed token, address indexed to, uint256 amount, uint256 quoteAmount);
+    /// @notice A conversion of waiting fees on the launch's pool (version 16; the sinks' event, so the indexer knows
+    ///         it): `amountIn` of the launch token (`sellMeme`) or of its quote asset, for `amountOut` of the other.
+    event Dispatched(address indexed token, bool sellMeme, uint256 amountIn, uint256 amountOut);
 
     constructor(address registry_) PikaAppBase(registry_) { }
 
@@ -135,14 +185,24 @@ contract PikaDividendApp is PikaAppBase, IPikaHolderBook {
     }
 
     /// @dev Parameters: `abi.encode(uint256 minHolding)` in whole tokens, 0 to `MAX_MIN_HOLDING_BPS` of the launch
-    ///      supply; 0 means no minimum. Always exactly one word: the creator chooses the minimum, so an empty binding
-    ///      is refused. The token is not initialized when it binds (its `totalSupply()` is still zero), so the supply
+    ///      supply; 0 means no minimum; dividends in both assets. Or, from version 16,
+    ///      `abi.encode(uint256 minHolding, uint8 payout)`: dividends only in the quote asset (`payout` 0, 报价币) or
+    ///      only in the launch token (1, 本币). The creator chooses the minimum, so an empty binding is refused. The token is not initialized when it binds (its `totalSupply()` is still zero), so the supply
     ///      is read from its factory, which fixes every launch's supply to `defaultSupply` in the same call.
     ///      The token set its quote before it registers, so both are stored here at once.
     function _register(address token, bytes calldata params) internal override {
-        if (params.length != 32) revert InvalidParams();
+        uint256 count;
+        if (params.length == 32) {
+            count = abi.decode(params, (uint256));
+        } else if (params.length == 64) {
+            uint8 payout;
+            (count, payout) = abi.decode(params, (uint256, uint8));
+            if (payout > 1) revert InvalidParams();
+            payoutOf[token] = payout == 0 ? PAYOUT_QUOTE : PAYOUT_TOKEN;
+        } else {
+            revert InvalidParams();
+        }
         uint256 supply = IPikaAppFactory(IPikaAppToken(token).factory()).defaultSupply();
-        uint256 count = abi.decode(params, (uint256));
         _wholeTokens(count, 0, supply * MAX_MIN_HOLDING_BPS / 10_000 / UNIT);
         address quote = _quote(token);
         if (quote == address(0)) revert InvalidParams();
@@ -199,7 +259,19 @@ contract PikaDividendApp is PikaAppBase, IPikaHolderBook {
     ///      that rest restarts the window (so a push cannot be sniped by a short hold); a smaller one joins the
     ///      release in progress and goes out over its remaining time, so dust bookings cannot keep stretching the
     ///      whole pile (audit 2026-11-07, U-3).
+    ///      A fee in the asset the launch does not pay in waits for a conversion instead (constant work as well).
     function _book(address token, address asset, uint256 amount) internal override {
+        uint8 payout = payoutOf[token];
+        if (payout == PAYOUT_QUOTE ? asset == token : payout == PAYOUT_TOKEN && asset != token) {
+            unconverted[token][asset] += amount;
+            if (unconvertedSince[token][asset] == 0) unconvertedSince[token][asset] = uint64(block.timestamp);
+            return;
+        }
+        _bookDividend(token, asset, amount);
+    }
+
+    /// @dev `_book` for an amount the holders earn in `asset`.
+    function _bookDividend(address token, address asset, uint256 amount) private {
         Book storage b = books[token][asset];
         _release(b, totalShares[token]);
         uint256 rest = b.unreleased;
@@ -414,6 +486,138 @@ contract PikaDividendApp is PikaAppBase, IPikaHolderBook {
         if (amount == 0) return 0;
         b.unreleased = 0;
         b.updatedAt = uint64(block.timestamp);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // 分红代币: conversions (version 16)
+    // ---------------------------------------------------------------------------------------------------------
+
+    /// @notice Swap `amountIn` of the fees waiting for a conversion into the asset the launch pays in, on its own
+    ///         pool through its router, for at least `minOut`, and book what the swap gives like a fee. Keeper-only
+    ///         (the registry's list): only a keeper names an honest minimum. Part of what waits may go at a time (the
+    ///         keeper keeps each swap's price impact small); the swap pays the outer fee like any trade, and this
+    ///         template's share of that fee comes back with a later push. Stops while the template is paused.
+    function convert(address token, uint256 amountIn, uint256 minOut, uint256 deadline)
+        external
+        nonReentrant
+        returns (uint256 spent, uint256 out)
+    {
+        _requireActive();
+        if (!IPikaAppRegistry(registry).keepers(msg.sender)) revert NotKeeper();
+        (address quote,) = _launch(token);
+        (bool sellMeme, address input) = _conversion(token, quote);
+        uint256 waiting = unconverted[token][input];
+        if (amountIn == 0 || amountIn > waiting) revert InvalidParams();
+        if (amountIn < 10 ** IERC20Metadata(input).decimals() / MIN_CONVERT_DIVISOR) revert BelowThreshold();
+        (spent, out) = _swap(token, sellMeme, amountIn, minOut, deadline);
+        // A fee push inside the swap could only add to what waits; the router spends at most `amountIn`.
+        uint256 left = unconverted[token][input] - spent;
+        unconverted[token][input] = left;
+        unconvertedSince[token][input] = left == 0 ? 0 : uint64(block.timestamp);
+        _bookDividend(token, sellMeme ? quote : token, out);
+    }
+
+    /// @notice Book fees that have waited `CONVERT_FALLBACK_DELAY` without any conversion in their own asset, for the
+    ///         holders: a conversion that never comes must not keep them from the holders for good. Anyone may call
+    ///         it; nothing is swapped and nothing leaves this contract. Reports `UnclaimedReclaimed` with this
+    ///         contract as the account (`amount` in the launch token, `quoteAmount` in its quote asset).
+    function bookUnconverted(address token) external nonReentrant returns (uint256 amount, uint256 quoteAmount) {
+        (address quote,) = _launch(token);
+        amount = _takeOverdue(token, token);
+        quoteAmount = _takeOverdue(token, quote);
+        if (amount == 0 && quoteAmount == 0) return (0, 0);
+        if (amount != 0) _bookDividend(token, token, amount);
+        if (quoteAmount != 0) _bookDividend(token, quote, quoteAmount);
+        emit UnclaimedReclaimed(token, address(this), amount, quoteAmount);
+    }
+
+    /// @notice When `bookUnconverted` may book what waits in `asset` for the launch; zero while nothing waits.
+    function fallbackAt(address token, address asset) external view returns (uint256) {
+        uint64 since = unconvertedSince[token][asset];
+        return since == 0 ? 0 : uint256(since) + CONVERT_FALLBACK_DELAY;
+    }
+
+    /// @notice The launch pool's current price and the side meme sits on, for keepers computing a minimum output
+    ///         (the sinks' `poolPrice`).
+    function poolPrice(address token) external view returns (uint160 sqrtPriceX96, bool memeIs0) {
+        _requireRegistered(token);
+        return _price(IPikaLaunchToken(token));
+    }
+
+    /// @notice Simulates a conversion's swap, pool depth and fees included, without keeping any change (the sinks'
+    ///         `previewSwap`, same shape). Call with eth_call; the nested self-call always reverts. `sellMeme` must be
+    ///         the launch's conversion direction.
+    function previewSwap(address token, bool sellMeme, uint256 amountIn)
+        external
+        nonReentrant
+        returns (uint256 output, uint160 sqrtPriceAfterX96)
+    {
+        (address quote,) = _launch(token);
+        (bool direction, address input) = _conversion(token, quote);
+        if (sellMeme != direction || amountIn == 0 || amountIn > unconverted[token][input]) revert InvalidParams();
+        try this.simulateSwap(token, sellMeme, amountIn) {
+            revert InvalidParams();
+        } catch (bytes memory reason) {
+            if (reason.length == 68 && bytes4(reason) == SwapPreview.selector) {
+                assembly ("memory-safe") {
+                    output := mload(add(reason, 36))
+                    sqrtPriceAfterX96 := mload(add(reason, 68))
+                }
+                return (output, sqrtPriceAfterX96);
+            }
+            assembly ("memory-safe") { revert(add(reason, 32), mload(reason)) }
+        }
+    }
+
+    /// @dev Only `previewSwap` can reach this entry. Reverting rolls back approvals, transfers, pool state and fees.
+    function simulateSwap(address token, bool sellMeme, uint256 amountIn) external {
+        if (msg.sender != address(this)) revert Unauthorized();
+        (, uint256 output) = _swap(token, sellMeme, amountIn, 1, block.timestamp);
+        (uint160 price,) = _price(IPikaLaunchToken(token));
+        revert SwapPreview(output, price);
+    }
+
+    /// @dev The conversion direction of a single-asset launch: sell the launch token when it pays in quote, buy it
+    ///      with quote when it pays in the token. A launch paying both has nothing to convert.
+    function _conversion(address token, address quote) private view returns (bool sellMeme, address input) {
+        uint8 payout = payoutOf[token];
+        if (payout == PAYOUT_BOTH) revert InvalidParams();
+        sellMeme = payout == PAYOUT_QUOTE;
+        input = sellMeme ? token : quote;
+    }
+
+    /// @dev Takes what has waited in `asset` past the fallback delay, or nothing.
+    function _takeOverdue(address token, address asset) private returns (uint256 amount) {
+        uint64 since = unconvertedSince[token][asset];
+        if (since == 0 || block.timestamp < uint256(since) + CONVERT_FALLBACK_DELAY) return 0;
+        amount = unconverted[token][asset];
+        unconverted[token][asset] = 0;
+        unconvertedSince[token][asset] = 0;
+    }
+
+    function _price(IPikaLaunchToken t) private view returns (uint160 sqrtPriceX96, bool memeIs0) {
+        memeIs0 = t.memeIsCurrency0();
+        PoolKey memory key = t.poolKey();
+        (sqrtPriceX96,,,) = ICLPoolManager(address(key.poolManager)).getSlot0(key.toId());
+    }
+
+    /// @dev One swap on the launch's pool through its router, from and to this contract; the router fills it in full
+    ///      or reverts (the sinks' `_swap`). Meme moving in and out of this contract reports to this book like any
+    ///      transfer; this contract never holds shares.
+    function _swap(address token, bool sellMeme, uint256 amountIn, uint256 minOut, uint256 deadline)
+        private
+        returns (uint256 spent, uint256 out)
+    {
+        if (minOut == 0) revert MissingMinimumOutput();
+        IPikaLaunchToken t = IPikaLaunchToken(token);
+        if (!t.tradingStarted()) revert NotGraduated();
+        address router = t.tradingRouter();
+        IERC20 input = IERC20(sellMeme ? token : t.quoteAsset());
+        input.forceApprove(router, amountIn);
+        (spent, out) = IPikaSwapRouter(router)
+            .swap(IPikaSwapRouter.SwapParams(token, sellMeme, amountIn, minOut, address(this), deadline, false));
+        input.forceApprove(router, 0);
+        emit Dispatched(token, sellMeme, spent, out);
     }
 
     /// @dev Settles what the old shares earned in both assets, then records the new shares. Releases ran before.
