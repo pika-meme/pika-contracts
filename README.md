@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Protocol **12**, contracts **v13.5.0**, exported from `johnyjt/pika` commit `32e02a60`.
+Protocol **12**, contracts **v13.6.0**, exported from `johnyjt/pika` commit `72c2c5d1`.
 This repository contains the source and focused tests submitted for OpenFour review, and the BSC mainnet deployment
 (next section). It does not contain production credentials, server code, or operational tooling. The descriptions below
 refer to this source snapshot.
@@ -45,7 +45,7 @@ Core `0xebe7b6C1089D9F72aD07f34E36d898e44E5e27f3`.
 one of the Safes (never the deployer or the keeper) and let the keeper be the deployer, which keeps only the keeper role
 after the deployment; the fork test covers that shape. The mainnet fork tests pass.
 
-**Not deployed: the v13.1.0 additions and their v13.2.0 to v13.5.0 fixes.** The hook's trade feed and the FOMOX / LUCKYX
+**Not deployed: the v13.1.0 additions, their v13.2.0 to v13.5.0 fixes and v13.6.0's dividend template v16.** The hook's trade feed and the FOMOX / LUCKYX
 templates (see "v13.1.0 changes since v13.0.0" and the two sections after it) are not deployed on mainnet; a BSC testnet
 deployment of the v13.1.0 version exists for trials only. The mainnet hook above is the v13.0.0 hook without the
 feed, the app registry lists only the three default templates, and no live contract has been changed for them.
@@ -127,6 +127,33 @@ configured official position manager and Infinity contracts. The pool uses tick 
   LUCKYX), after the fees are taken, each with a fixed gas stipend (300,000 since v13.2.0, 250,000 in v13.1.0) inside
   `try`; a failing app never fails the swap. Launches without such apps pay nothing extra per swap. See "v13.1.0
   changes since v13.0.0".
+
+## v13.6.0 changes since v13.5.0
+
+Only the dividend template changed (`PikaDividendApp` `VERSION` 16, "dividend token"). The four audited and registered
+contracts, the other templates and the hook are unchanged. Not deployed on testnet or mainnet: going live is an
+`upgradeTemplate` by the template upgrade timelock.
+
+- **One dividend asset per launch.** Launch parameters may be 64 bytes, `abi.encode(uint256 minHolding, uint8 payout)`:
+  payout 0 shares only the quote asset, 1 only the launch token; other values revert. 32-byte parameters (every launch
+  before v16) keep sharing both assets. `payoutOf(token)`: 0 both, 1 quote, 2 token.
+- **The other asset waits for a conversion.** The token still pushes project fees per asset (buy fees in the token, sell
+  fees in the quote). Fees not in the dividend asset go to `unconverted[token][asset]`, with `unconvertedSince` as the
+  start, and stay out of the release window. The keeper's `convert(token, amountIn, minOut, deadline)` swaps them on the
+  launch's own pool through its router (the keeper names the minimum output; any part at a time, at least 1/100 of a
+  unit of the input; refused while the template is paused) and books the output as dividends, reported with the
+  existing `Dispatched`. `previewSwap` and `poolPrice` are the sinks' views, for the keeper's minimum.
+- **Seven-day fallback.** What waits `CONVERT_FALLBACK_DELAY` (7 days) without a conversion can be booked in its own
+  asset by anyone through `bookUnconverted(token)`, also while paused, reported with the existing
+  `UnclaimedReclaimed` with the template itself as the account. A single-asset launch may therefore pay the other asset
+  after a fallback; `claim` still returns both. `fallbackAt(token, asset)` says when.
+- **Storage**: three mappings appended (`payoutOf`, `unconverted`, `unconvertedSince`), nothing else moved. On a BSC
+  mainnet fork the live dividend proxy was upgraded to v16 and the whole live mainnet suite passed, plus a quote
+  conversion and a token-payout fallback scenario (`test/mainnet-live/PikaDividendV16LiveFork.t.sol` in the main
+  repository).
+- **Trust**: the keeper must name an honest minimum output, as for the burn and liquidity sinks; it cannot take the
+  fees, and the output can only be booked as dividends. If it never converts, anyone pays the fees out in their own
+  asset after seven days.
 
 ## v13.5.0 changes since v13.4.0
 
@@ -509,7 +536,14 @@ an audit of OpenFour's closed-source internals. Gas depends on the selected apps
 
 ## Validation of this snapshot
 
-On 2026-12-01 (v13.5.0), a fresh clone of this repository with pinned submodules, populated from the `32e02a60`
+On 2026-12-02 (v13.6.0), a fresh clone of this repository with pinned submodules, populated from the `72c2c5d1`
+audited sources (`git diff v13.5.0 -- src` touches only `PikaDividendApp.sol`), built with both compilers through Hardhat
+(**129 files**; `PikaDividendApp` 16,157 bytes) and passed the lite profile (**121 passed**) and the default release
+profile (**129 passed, 3 skipped**). In the main repository the dividend-token tests passed (the lite suite of 441,
+and 8 under the release profile), and on a BSC mainnet fork the live dividend proxy upgraded to v16 passed all 21 live
+scenarios. The creation, trading and graduation paths did not change, so the two fork groups were not rerun.
+
+Earlier: on 2026-12-01 (v13.5.0), a fresh clone of this repository with pinned submodules, populated from the `32e02a60`
 export (`git diff v13.4.0 -- src` touches only `PikaLuckyxApp.sol` and the new `PikaLuckyxDraw.sol`), passed the Hardhat
 dual-compiler build (**129 files**; `PikaLuckyxApp` 24,432 bytes, `PikaLuckyxDraw` 3,121 bytes), the lite profile
 (**121 passed**) and the default release profile (**129 passed, 3 skipped**). In the main repository the prize

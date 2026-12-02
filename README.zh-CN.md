@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-协议版本 **12**，合约版本 **v13.5.0**，来自主仓库 `johnyjt/pika` 提交 `32e02a60`。
+协议版本 **12**，合约版本 **v13.6.0**，来自主仓库 `johnyjt/pika` 提交 `72c2c5d1`。
 本仓库只包含 OpenFour 审核所需的源码和测试，以及 BSC 主网的部署信息（见下节），不含生产凭证、服务端或运维工具。
 以下描述针对这份源码。
 
@@ -26,7 +26,7 @@
 
 **部署脚本在 `v13.0.0` 之后的改动**（只有 `script/DeployPikaMainnet.s.sol` 和 `test/fork/DeployPikaMainnet.t.sol`）：CONFIG 填入上面的地址；部署前检查允许 guardian 是三个 Safe 之一（仍不能是部署钱包或 keeper），允许 keeper 就是部署钱包（部署后它只保留 keeper 角色）；分叉测试按这个形态补了用例。主网分叉测试全部通过。
 
-**v13.1.0 新增的部分和 v13.2.0 到 v13.5.0 对它的修复都没有部署到主网。** hook 的逐笔成交通知和 FOMOX / LUCKYX 两个模板（见“v13.1.0 相对 v13.0.0 的改动”和它前面两节）不在主网上；BSC 测试网有一套 v13.1.0 版本，只用于试验。主网的 hook 是不带通知的 v13.0.0 版本，App registry 只登记了三个默认模板，没有为它们改动任何线上合约。
+**v13.1.0 新增的部分、v13.2.0 到 v13.5.0 对它的修复和 v13.6.0 的分红模板 v16 都没有部署到主网。** hook 的逐笔成交通知和 FOMOX / LUCKYX 两个模板（见“v13.1.0 相对 v13.0.0 的改动”和它前面两节）不在主网上；BSC 测试网有一套 v13.1.0 版本，只用于试验。主网的 hook 是不带通知的 v13.0.0 版本，App registry 只登记了三个默认模板，没有为它们改动任何线上合约。
 
 ## 审核范围
 
@@ -81,6 +81,16 @@ Pika 没有取回毕业 LP 的入口；安全性依赖配置的官方 position m
 - 任意路由/locker 在发射池交易均经过 hook；代币仍可在其他池交易。第三方可提供全区间流动性，其他区间只准由项目订单管理器创建，订单领取时收费。
   订单即使已完全换币，`settle` 移除仓位之前仍可能随价格反转而换回。
 - v13.1.0 起 hook 还可以把发射池的每笔成交在收完手续费后通知给项目最多两个成交类应用（FOMOX、LUCKYX），每个有固定的 gas 额度（v13.2.0 起 300,000，v13.1.0 为 250,000）、包在 `try` 里，应用失败不影响成交；没有这类应用的项目每笔成交不多花 gas。见“v13.1.0 相对 v13.0.0 的改动”。
+
+## v13.6.0 相对 v13.5.0 的改动
+
+只改了持币分红模板（`PikaDividendApp` `VERSION` 16，「分红代币」）；审核登记的四个合约、其他模板和 hook 都没变。没有部署到测试网和主网，上线要由模板升级 timelock 执行 `upgradeTemplate`。
+
+- **按项目选一种分红资产。** 发行参数可以是 64 字节的 `abi.encode(uint256 minHolding, uint8 payout)`：payout 0 只分报价币，1 只分本币（发射代币），其他值回滚；32 字节的参数（v16 之前的全部项目）照旧两种资产都分。`payoutOf(token)`：0 两种都分，1 报价币，2 本币。
+- **另一种资产先等兑换。** 代币照旧按资产推送项目费（买入费是代币、卖出费是报价币）。不是分红资产的手续费记进 `unconverted[token][asset]`、`unconvertedSince` 记起点，不进释放窗口。keeper 用 `convert(token, amountIn, minOut, deadline)` 经项目自己的 router 在官方池子里兑换（keeper 给出最少输出，可以分批，每次不少于输入资产的 1/100 个单位，模板暂停时拒绝），换得的按分红入账；事件沿用 `Dispatched`。`previewSwap` 和 `poolPrice` 同各 sink，供 keeper 算最少输出。
+- **7 天兜底。** 等待满 `CONVERT_FALLBACK_DELAY`（7 天）还没兑换的部分，任何人可调 `bookUnconverted(token)` 按原资产记入分红（模板暂停时也可以）；事件沿用 `UnclaimedReclaimed`，账户是模板自己。所以单一资产的项目在兜底时也可能分到另一种资产，`claim` 照旧返回两种。`fallbackAt(token, asset)` 是可兜底的时间。
+- **存储布局**：只在末尾追加 `payoutOf`、`unconverted`、`unconvertedSince` 三个映射。主网分叉上把线上分红代理升级到 v16 后，主网实盘场景全部通过，另有报价币兑换和本币兜底两个场景（主仓库 `test/mainnet-live/PikaDividendV16LiveFork.t.sol`）。
+- **信任假设**：keeper 兑换时须诚实给最少输出（同销毁、加池子 sink）；它拿不走手续费，换得的只能记入分红。keeper 一直不兑换时，7 天后任何人都能按原资产发放。
 
 ## v13.5.0 相对 v13.4.0 的改动
 
@@ -268,7 +278,9 @@ Gas 随应用和持仓状态变化，请用本版本 `test_GasOnRealCore --isola
 
 ## 本快照验证结果
 
-2026-12-01（v13.5.0），在本仓库的全新克隆中导入 `32e02a60` 的审核源码（`git diff v13.4.0 -- src` 只涉及 `PikaLuckyxApp.sol` 和新增的 `PikaLuckyxDraw.sol`），Hardhat 双编译器构建（**129 个文件**；`PikaLuckyxApp` 24,432 字节、`PikaLuckyxDraw` 3,121 字节）、lite 配置（**121 项通过**）、默认发布配置（**129 项通过、3 项跳过**）都通过。主仓库里奖池模板测试和审计回归（lite）通过，LUCKYX 版本 5 的测试和 Gas 测量在发布配置（via-IR）下通过。
+2026-12-02（v13.6.0），在本仓库的全新克隆中导入 `72c2c5d1` 的审核源码（`git diff v13.5.0 -- src` 只涉及 `PikaDividendApp.sol`），Hardhat 双编译器构建（**129 个文件**；`PikaDividendApp` 16,157 字节）、lite 配置（**121 项通过**）、默认发布配置（**129 项通过、3 项跳过**）都通过。主仓库里分红代币测试（lite 全套 441 项、发布配置下 8 项）通过；BSC 主网分叉上把线上分红代理升级到 v16 后，主网实盘 21 个场景全部通过。创建、交易、毕业路径没有改动，没有重跑两组分叉测试。
+
+之前：2026-12-01（v13.5.0），在本仓库的全新克隆中导入 `32e02a60` 的审核源码（`git diff v13.4.0 -- src` 只涉及 `PikaLuckyxApp.sol` 和新增的 `PikaLuckyxDraw.sol`），Hardhat 双编译器构建（**129 个文件**；`PikaLuckyxApp` 24,432 字节、`PikaLuckyxDraw` 3,121 字节）、lite 配置（**121 项通过**）、默认发布配置（**129 项通过、3 项跳过**）都通过。主仓库里奖池模板测试和审计回归（lite）通过，LUCKYX 版本 5 的测试和 Gas 测量在发布配置（via-IR）下通过。
 
 之前：2026-11-30（v13.4.0），在本仓库的全新克隆中导入 `03537647` 的审核源码（`git diff v13.3.0 -- src` 只涉及 `PikaLuckyxApp.sol`），Hardhat 双编译器构建（**128 个文件**；`PikaLuckyxApp` 23,890 字节）、lite 配置（**121 项通过**）、默认发布配置（**129 项通过、3 项跳过**）都通过。主仓库里奖池模板测试和审计回归共 141 项通过。BSC 测试网上 LUCKYX 已原地升级到版本 4（FOMOX 到版本 2，换了第 2 代成交通知的 hook）；一次在版本 3 时申请的开奖收到了真实的 Chainlink VRF 回调，升级后由 keeper 发奖。完整的版本 4 开奖还没在测试网跑过。
 
