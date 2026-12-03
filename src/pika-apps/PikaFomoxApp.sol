@@ -9,7 +9,8 @@ import { PikaPrizeAppBase } from "./PikaPrizeAppBase.sol";
 /// @dev One proxy serves every launch that binds it; everything is keyed by the launch token. Parameters are fixed at
 ///      creation (`FomoxParams`). Rounds:
 ///      - A round starts with the first valid buy once the pool holds at least the launch's start threshold. Each
-///        valid buy sets the deadline to now + the current countdown T, where T starts at `t0` and loses `shrinkStep`
+///        valid buy moves the deadline to now + the current countdown T (never to an earlier time than the deadline
+///        already set: version 3), where T starts at `t0` and loses `shrinkStep`
 ///        for every full `shrinkInterval` the round has run, down to `minT`; every round starts again from `t0`. A buy
 ///        at or after the deadline does not count; the round waits for `settle`: a keeper's for the first
 ///        `KEEPER_WINDOW` after the deadline (it is reimbursed), anyone's after that. Between the deadline and the
@@ -32,7 +33,7 @@ import { PikaPrizeAppBase } from "./PikaPrizeAppBase.sol";
 ///        rounding left after the last batch.
 contract PikaFomoxApp is PikaPrizeAppBase {
     bytes32 public constant KEY = "fomox";
-    uint16 public constant VERSION = 2;
+    uint16 public constant VERSION = 3;
     /// @notice Valid buys remembered per launch for the ranking (the newest `RING`).
     uint256 public constant RING = 32;
     /// @notice Most participants paid by one `distribute` call.
@@ -126,7 +127,8 @@ contract PikaFomoxApp is PikaPrizeAppBase {
     error NotSettled();
 
     event RoundStarted(address indexed token, uint32 indexed round, uint256 pool);
-    /// @notice A valid buy: the countdown now ends at `deadline`, `countdown` seconds after the buy.
+    /// @notice A valid buy: the round now ends at `deadline`, `countdown` seconds after the buy or later (a buy just
+    ///         past a shrink leaves the later deadline the buy before it set).
     event BuyRecorded(
         address indexed token,
         uint32 indexed round,
@@ -225,7 +227,10 @@ contract PikaFomoxApp is PikaPrizeAppBase {
             return;
         }
         uint32 t = _countdown(c, r.start);
-        r.deadline = uint64(block.timestamp + t);
+        // A buy never brings the round's end forward: just past a shrink the new countdown can end before the one
+        // the last buy set, by up to a `shrinkStep` (audit 2026-12-03).
+        uint64 end = uint64(block.timestamp + t);
+        if (end > r.deadline) r.deadline = end;
         uint32 seq = ++r.seq;
         rounds[token] = r;
         ring[token][seq % RING] = trader;
