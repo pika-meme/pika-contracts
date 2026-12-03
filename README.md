@@ -2,7 +2,7 @@
 
 [中文](README.zh-CN.md)
 
-Protocol **12**, contracts **v13.6.0**, exported from `johnyjt/pika` commit `72c2c5d1`.
+Protocol **12**, contracts **v13.7.0**, exported from `johnyjt/pika` commit `45738b9d`.
 This repository contains the source and focused tests submitted for OpenFour review, and the BSC mainnet deployment
 (next section). It does not contain production credentials, server code, or operational tooling. The descriptions below
 refer to this source snapshot.
@@ -45,7 +45,7 @@ Core `0xebe7b6C1089D9F72aD07f34E36d898e44E5e27f3`.
 one of the Safes (never the deployer or the keeper) and let the keeper be the deployer, which keeps only the keeper role
 after the deployment; the fork test covers that shape. The mainnet fork tests pass.
 
-**Not deployed: the v13.1.0 additions, their v13.2.0 to v13.5.0 fixes and v13.6.0's dividend template v16.** The hook's trade feed and the FOMOX / LUCKYX
+**Not deployed: the v13.1.0 additions, their v13.2.0 to v13.5.0 and v13.7.0 fixes and v13.6.0's dividend template v16.** The hook's trade feed and the FOMOX / LUCKYX
 templates (see "v13.1.0 changes since v13.0.0" and the two sections after it) are not deployed on mainnet; a BSC testnet
 deployment of the v13.1.0 version exists for trials only. The mainnet hook above is the v13.0.0 hook without the
 feed, the app registry lists only the three default templates, and no live contract has been changed for them.
@@ -127,6 +127,21 @@ configured official position manager and Infinity contracts. The pool uses tick 
   LUCKYX), after the fees are taken, each with a fixed gas stipend (300,000 since v13.2.0, 250,000 in v13.1.0) inside
   `try`; a failing app never fails the swap. Launches without such apps pay nothing extra per swap. See "v13.1.0
   changes since v13.0.0".
+
+## v13.7.0 changes since v13.6.0
+
+Only the FOMOX template changed (`PikaFomoxApp` `VERSION` 3). The four audited and registered contracts, the other
+templates and the hook are unchanged. Not deployed on testnet or mainnet: going live is an `upgradeTemplate` by the
+template upgrade timelock (the BSC testnet runs version 2).
+
+- **A buy never brings the round's end forward.** A valid buy sets the deadline to now + the current countdown, and
+  since version 3 only when that is later than the deadline already set. The countdown loses a `shrinkStep` for every
+  full `shrinkInterval` the round has run, so in version 2 a buy just past a shrink could end the round sooner than the
+  buy before it had left it, by up to one `shrinkStep` (at most 600 s): the buyer became the last buyer and cut the
+  time the others had to answer (internal audit of 2026-12-03).
+- **Nothing else moves.** `BuyRecorded` still reports the deadline in force after the buy and the countdown of the
+  current step; no event, function or storage slot changed. Parameter ranges are as before (the shortest countdown
+  `minT` is still 30 s to `t0` on chain; the platform's create page and server now ask for at least 60 s).
 
 ## v13.6.0 changes since v13.5.0
 
@@ -536,7 +551,14 @@ an audit of OpenFour's closed-source internals. Gas depends on the selected apps
 
 ## Validation of this snapshot
 
-On 2026-12-02 (v13.6.0), a fresh clone of this repository with pinned submodules, populated from the `72c2c5d1`
+On 2026-12-03 (v13.7.0), a fresh clone of this repository with pinned submodules, populated from the `45738b9d`
+audited sources (`git diff v13.6.0 -- src` touches only `PikaFomoxApp.sol`), built with both compilers through Hardhat
+(**129 files**; `PikaFomoxApp` 22,843 bytes under the release profile) and passed the lite profile (**121 passed**) and
+the default release profile (**129 passed, 3 skipped**). In the main repository the prize-app tests (37) and the audit
+regressions (140, with the new deadline test) passed under the lite profile. The creation, trading and graduation paths
+did not change, so the two fork groups were not rerun.
+
+Earlier: on 2026-12-02 (v13.6.0), a fresh clone of this repository with pinned submodules, populated from the `72c2c5d1`
 audited sources (`git diff v13.5.0 -- src` touches only `PikaDividendApp.sol`), built with both compilers through Hardhat
 (**129 files**; `PikaDividendApp` 16,157 bytes) and passed the lite profile (**121 passed**) and the default release
 profile (**129 passed, 3 skipped**). In the main repository the dividend-token tests passed (the lite suite of 441,
